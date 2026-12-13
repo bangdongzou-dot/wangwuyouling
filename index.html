@@ -7314,8 +7314,13 @@ var FR_CHAT_REQUEST_CORE = (function () {
 
     els.hint.textContent = state.builtin && state.builtin !== state.current
       ? '（内置版本 ' + state.builtin + '）' : '';
-    if (/^1\.(?:0\.\d+|1\.0)$/.test(state.builtin || '') && state.builtin !== state.current) {
-      els.hint.textContent += ' 当前启动器可能在异常退出后退回旧版。请安装最新版 PC 完整包，网页热更新无法替换启动器。';
+    if (state.needsInstaller) {
+      var link = el('button');
+      link.type = 'button';
+      link.id = 'fr-vp-installer';
+      link.textContent = '下载 PC 完整包';
+      link.onclick = downloadInstaller;
+      els.hint.appendChild(link);
     }
 
     if (state.downloading) {
@@ -7391,6 +7396,7 @@ var FR_CHAT_REQUEST_CORE = (function () {
       state.current = s.current || '';
       state.source = s.source || '';
       state.builtin = s.builtin || '';
+      state.needsInstaller = needsInstaller(s);
       state.available = s.available || null;
       state.downloading = !!s.downloading;
       state.progress = s.progress || 0;
@@ -7565,6 +7571,57 @@ var FR_CHAT_REQUEST_CORE = (function () {
       t = t.parentElement;
     }
   }, true);
+
+  // A hot page can report 1.2.10 even when the installed PC launcher is much older.
+  var installerUrl = 'https://github.com/bangdongzou-dot/wangwuyouling/releases/download/v1.2.10/Fanren-Replay-Setup-1.2.10.exe';
+  function needsInstaller(info) {
+    if (!info || info.pcUpdateSupported === true || info.source !== 'hot' ||
+        !/Electron\//i.test(navigator.userAgent) || window !== window.top) return false;
+    var parts = /^(\d+)\.(\d+)\.(\d+)(?:\.\d+)?$/.exec(info.builtin || '');
+    if (!parts) return false;
+    return +parts[1] < 1 || (+parts[1] === 1 && (+parts[2] < 2 || (+parts[2] === 2 && +parts[3] < 10)));
+  }
+
+  function downloadInstaller() {
+    // The installed launcher forwards new HTTPS windows to the system browser.
+    window.open(installerUrl, '_blank', 'noopener,noreferrer');
+  }
+
+  async function remindLegacyPC() {
+    if (state.standalone || window !== window.top || !/Electron\//i.test(navigator.userAgent)) return;
+    var info;
+    try { info = await window.frUpdate.info(); } catch (_) { return; }
+    if (!needsInstaller(info) || document.getElementById('fr-pc-install')) return;
+    var box = document.createElement('dialog');
+    box.id = 'fr-pc-install';
+    box.setAttribute('aria-labelledby', 'fr-pc-install-title');
+    box.setAttribute('aria-describedby', 'fr-pc-install-body');
+    box.innerHTML = [
+      '<style>',
+      '#fr-pc-install{box-sizing:border-box;width:min(480px,92vw);max-height:90vh;overflow:auto;margin:auto;padding:26px;color:#efe6d6;background:linear-gradient(135deg,#30291e,#191713 70%);border:1px solid #95723f;border-radius:15px;box-shadow:0 20px 70px #0009;font:16px/1.75 "Microsoft YaHei",sans-serif;text-align:left}',
+      '#fr-pc-install::backdrop{background:rgba(8,7,5,.72)}',
+      '#fr-pc-install-title{font-size:22px;font-weight:700;color:#f1d49b;margin:5px 0 10px}',
+      '#fr-pc-install small{display:block;color:#cbb792;font-size:13px}',
+      '#fr-pc-install footer{display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-end;margin-top:22px}',
+      '#fr-pc-install button{font:inherit;font-weight:600;cursor:pointer;padding:9px 18px;border-radius:8px;border:1px solid #816944;color:#e5cfaa;background:transparent;min-height:44px}',
+      '#fr-pc-install button:last-child{color:#291d0a;background:#ebc985}',
+      '#fr-pc-install button:hover{filter:brightness(1.15);border-color:#ffe6ae}',
+      '</style>',
+      '<small id="fr-pc-installed-versions"></small>',
+      '<div id="fr-pc-install-title">还需安装一次 PC 完整包</div>',
+      '<div id="fr-pc-install-body">游戏内容已更新，电脑上的主程序还是旧版。请先保存进度并退出游戏，再运行下载的安装包。装好这一次，以后主程序就能直接在游戏里更新。</div>',
+      '<footer><button type="button" autofocus>稍后再说</button><button type="button" id="fr-pc-download">下载完整包（.exe）</button></footer>'
+    ].join('');
+    box.querySelector('small').textContent = '游戏内容 ' + info.current + '　·　主程序 ' + info.builtin;
+    box.querySelector('button').onclick = function () { box.close(); };
+    box.querySelector('#fr-pc-download').onclick = function () { downloadInstaller(); box.close(); };
+    box.addEventListener('close', function () { box.remove(); }, { once: true });
+    document.body.appendChild(box);
+    box.showModal();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', remindLegacyPC, { once: true });
+  else remindLegacyPC();
+
 
   // 给提示条和其他模块用
   window.frVersionPanel = { show: show, hide: hide };
