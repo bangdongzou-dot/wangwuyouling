@@ -1,10 +1,26 @@
 {
-  "version": "1.3.1",
+  "pc": {
+    "version": "1.3.1",
+    "size": 150984958,
+    "sha256": "de4be5f048d62a378a35bf91f00b1f1c215b8d5f661086636e3feef7d02e1d29",
+    "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
+    "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
+  },
+  "version": "1.3.2",
   "url": "https://raw.githubusercontent.com/bangdongzou-dot/wangwuyouling/main/index.html",
-  "sha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
-  "size": 51677906,
-  "notes": "【修复】在世界档案中删除离场人物后，下一回合或重新读档时，已删除的人物不会再被旧记录恢复。单个删除和批量删除均已修复。；【提醒】之前已经重新出现的离场 NPC，请在更新后再删除一次。；【版本更正】上一版 PC 版本号应为 1.3.0，实际显示为 1.2.10。本次统一更新至 1.3.1。",
+  "sha256": "3d3c06816ff78417ff7a035d88cbe7fbf6df73446fc4d1ef7141295e3ca6c727",
+  "size": 51678240,
+  "notes": "【世界年表】修复首次开启「API 推断当前时间点和 E-###」时无法保存的问题。接口只需在接口库配置一次，也可以先开启推断，再绑定接口。；【时间推断】修复已有世界时间时，年表可能跳过已绑定接口的问题。切换模型后，下次推断会使用新选择的模型。；【提示修正】按事件编号推断时，已命中 E-### 的结果不再误报为“未命中，已回退到世界时间”。",
   "changelog": [
+    {
+      "version": "1.3.2",
+      "date": "2026-12-15",
+      "items": [
+        "【世界年表】修复首次开启「API 推断当前时间点和 E-###」时无法保存的问题。接口只需在接口库配置一次，也可以先开启推断，再绑定接口。",
+        "【时间推断】修复已有世界时间时，年表可能跳过已绑定接口的问题。切换模型后，下次推断会使用新选择的模型。",
+        "【提示修正】按事件编号推断时，已命中 E-### 的结果不再误报为“未命中，已回退到世界时间”。"
+      ]
+    },
     {
       "version": "1.3.1",
       "date": "2026-12-13",
@@ -554,12 +570,5 @@
       ]
     }
   ],
-  "releasedAt": "2026-12-13T10:33:26.723Z",
-  "pc": {
-    "version": "1.3.1",
-    "size": 150984958,
-    "sha256": "de4be5f048d62a378a35bf91f00b1f1c215b8d5f661086636e3feef7d02e1d29",
-    "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
-    "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
-  }
+  "releasedAt": "2026-12-15T12:43:15.939Z"
 }
