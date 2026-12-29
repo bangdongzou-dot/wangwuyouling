@@ -6,12 +6,20 @@
     "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
     "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
   },
-  "version": "1.4.0",
+  "version": "1.4.1",
   "url": "https://raw.githubusercontent.com/bangdongzou-dot/wangwuyouling/main/index.html",
-  "sha256": "2a986041b305f2d5bfd273bdfff9934be9b40fe2cd1fb7017af075237aed5632",
-  "size": 52270560,
+  "sha256": "658a0de5298d9041cbfdfd8f0509c4aee01a22a03757e939889baa87804e5166",
+  "size": 52277212,
   "notes": "",
   "changelog": [
+    {
+      "version": "1.4.1",
+      "date": "2026-12-30",
+      "items": [
+        "【修复】全面修正 335 条内置预制原著成品（E-001 ～ E-335）的人物数据错位：修正人物状态/Buff 误显目标、特殊体质误显人际关系及已故人物战斗状态异常，升级后自动同步新版内置预制成品。",
+        "【优化】统一校准预制成品的物品分类、装备容器神识门槛与凡人境界格式，并拆分人物当前动机、短期目标、长期目标与内心想法，消除三行复读与模板化描述。"
+      ]
+    },
     {
       "version": "1.4.0",
       "date": "2026-12-30",
@@ -697,5 +705,5 @@
       ]
     }
   ],
-  "releasedAt": "2026-12-29T16:12:36.498Z"
+  "releasedAt": "2026-12-29T17:05:40.739Z"
 }
