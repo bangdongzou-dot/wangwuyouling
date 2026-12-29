@@ -3,7 +3,7 @@ import { PREBUILT_TERMINAL_TEXT_RULE, PREBUILT_PROFILE_ESTIMATE_RULE, missingPre
 import { entrySpan, parseTimePoint, parseTimePrecision, normalizeNodeTiming, nodeTimingWindow } from './interval.js';
 import { CHARACTER_STATUS_RULE, carryCharacterStatus } from './character-status.js';
 import { characterNamesFromTitle, eventCodeFromTitle } from './vector-input.js';
-import { coalesceTreasureSets, equipmentEligibility, getEquipmentSlots, isTreasureSet, SUPPORTED_ITEM_TYPES } from './equipment-layout.js';
+import { coalesceTreasureSets, equipmentEligibility, EQUIPMENT_ITEM_UNIT_RULE, getEquipmentSlots, isHeldShield, isTreasureSet, normalizeEquipmentLayout, SUPPORTED_ITEM_TYPES } from './equipment-layout.js';
 import { canonActorId } from './role-roster.js';
 import { withRetry } from './retry.js';
 import { normalizeRequestLimits } from './request-budget.js';
@@ -398,11 +398,19 @@ export function routePrebuiltBoundary(boundary, ledger) {
   const unreached=new Set(plan.ordinaryUnreachedEventIds||[]);
   const reachedMarkers=new Set(analysis.prebuiltThrough||[]);
   const progressEvents=new Set((analysis.prebuiltReached||[]).map(row=>row.eventId));
-  const closedByEvidence=new Set(candidates.filter(event=>(analysis.prebuiltReached||[])
-    .some(row=>row.eventId===codeOf(event)&&event.prebuilt?.nodes?.some(node=>node.id===row.id))).map(codeOf));
   const products=prebuiltBoundaryEvents(candidates);
   const matched=candidates.length>0&&products.length===candidates.length;
+  const noEventAdvance=plan.turnAdvanceTier==='sameEventNoProgress';
   const productsById=new Map(products.map(event=>[event.code,event]));
+  const confirmedPeople=new Map();
+  for(const marker of analysis.prebuiltReached||[]){
+    const node=productsById.get(marker.eventId)?.nodes.find(row=>row.id===marker.id);
+    if(!node)continue;
+    const names=confirmedPeople.get(marker.eventId)||new Set();
+    for(const name of node.actors)names.add(name);
+    confirmedPeople.set(marker.eventId,names);
+  }
+  const hasPrebuiltActor=(id,name)=>productsById.get(id)?.nodes.some(node=>node.actors.includes(name));
   const openingElapsed=matched?(ledger?openingElapsedMarkers(boundary,ledger,productsById):plan.openingElapsed||{}):{};
   const openingPeople=new Set();
   for(const [code,markers] of Object.entries(openingElapsed)){
@@ -418,7 +426,7 @@ export function routePrebuiltBoundary(boundary, ledger) {
     (row.actors?.includes(name)||row.withdrawnActors?.includes(name)||row.resolution==='cancelled'&&node.actors.includes(name)));
   if(sameDay){
     for(const [name,job] of jobs){
-      const eventIds=job.eventIds.filter(id=>closedByEvidence.has(id)||breakActors.has(name)||
+      const eventIds=job.eventIds.filter(id=>confirmedPeople.get(id)?.has(name)||breakActors.has(name)||
         productsById.get(id)?.nodes.some(node=>hasMutation(node,name)));
       if(eventIds.length)jobs.set(name,{...job,eventIds});
       else jobs.delete(name);
@@ -428,16 +436,19 @@ export function routePrebuiltBoundary(boundary, ledger) {
     ...(analysis.eventProgress||[]).filter(row=>row.occurred?.length||row.nodes?.some(n=>n.state==='done'||n.state==='mutated')).map(row=>row.eventId),
     ...candidates.filter(event=>event.prebuilt?.nodes?.some(n=>reachedMarkers.has(n.id)||n.milestones?.some(m=>reachedMarkers.has(m.id)))).map(codeOf),
   ]);
-  const advancingEvents=new Set([...(!sameDay&&plan.turnAdvanceTier==='sameEventProgress'?[...covered,...confirmedAdvancingEvents]:closedByEvidence)]
+  const advancingEvents=new Set([...(!sameDay&&plan.turnAdvanceTier==='sameEventProgress'?[...covered,...confirmedAdvancingEvents]:confirmedPeople.keys())]
     .filter(id=>!unreached.has(id)));
   const quietActors=new Set((plan.decisions||[]).filter(row=>row.canonAdvance==='none').map(row=>row.actorRef||row.name));
   const involved=actors.filter(actor=>plan.turnAdvanceTier==='outsideRange'?jobs.has(actor.name)||deferred.has(actor.actorRef):
+    plan.turnAdvanceTier==='crossEvent'&&covered.size?actor.eventIds.some(id=>covered.has(id))||jobs.has(actor.name)||deferred.has(actor.actorRef):
     advancingEvents.size?actor.eventIds.some(id=>advancingEvents.has(id))||jobs.has(actor.name)||deferred.has(actor.actorRef):
     plan.turnAdvanceTier!=='crossEvent'||!covered.size||actor.eventIds.some(id=>covered.has(id))||jobs.has(actor.name));
   for(const actor of involved){
     if(deferred.has(actor.actorRef))continue;
     const eventIds=actor.eventIds.filter(id=>!covered.size||covered.has(id));
-    const actualAdvance=actor.eventIds.filter(id=>advancingEvents.has(id)&&(confirmedAdvancingEvents.has(id)||!quietActors.has(actor.actorRef||actor.name)));
+    const actualAdvance=actor.eventIds.filter(id=>advancingEvents.has(id)&&
+      (!(sameDay||noEventAdvance)||confirmedPeople.get(id)?.has(actor.name))&&
+      (confirmedAdvancingEvents.has(id)||!quietActors.has(actor.actorRef||actor.name)));
     if(plan.turnAdvanceTier==='crossEvent'&&covered.size&&eventIds.length){
       jobs.set(actor.name,{...jobs.get(actor.name),actorRef:actor.actorRef,name:actor.name,eventIds,depth:'full'});
     }else if(actualAdvance.length){
@@ -447,13 +458,24 @@ export function routePrebuiltBoundary(boundary, ledger) {
     }else if(sameDay){
       const eventIds=actor.eventIds.filter(id=>productsById.get(id)?.nodes.some(node=>hasMutation(node,actor.name)));
       if(eventIds.length&&!jobs.has(actor.name))jobs.set(actor.name,{...actor,eventIds,depth:'incremental'});
-    }else if(!jobs.has(actor.name)&&sceneFacts.has(actor.name)&&!heldActors.has(actor.name)&&plan.turnAdvanceTier!=='outsideRange'){
+    }else if(!noEventAdvance&&plan.turnAdvanceTier!=='outsideRange'&&!jobs.has(actor.name)&&sceneFacts.has(actor.name)&&!heldActors.has(actor.name)){
       jobs.set(actor.name,{actorRef:actor.actorRef,name:actor.name,eventIds:actor.eventIds,depth:'incremental'});
     }
   }
+  if(matched)for(const [name,job] of jobs){
+    if(breakActors.has(name))continue;
+    const eventIds=job.eventIds.filter(id=>hasPrebuiltActor(id,name));
+    if(eventIds.length)jobs.set(name,{...job,eventIds});
+    else jobs.delete(name);
+  }
   const progressOnly=progressEvents.size&&!jobs.size&&!analysis.worldEvents?.length;
-  const refs=new Set([...(sameDay||progressOnly?[]:involved),...jobs.values(),
-    ...actors.filter(row=>openingPeople.has(row.name))].flatMap(row=>[row.actorRef,row.name]).concat([...openingPeople],plan.deferredRefs));
+  // 已封存的归属可能已有写入。只有新轮才按本轮实际任务和开局预制分配。
+  const unsupportedRefs=new Set(matched?actors.filter(actor=>!breakActors.has(actor.name)&&
+    !actor.eventIds.some(id=>hasPrebuiltActor(id,actor.name))).flatMap(actor=>[actor.actorRef,actor.name]):[]);
+  const frozenOwners=noEventAdvance?(plan.canonOwnedRefs||plan.prebuiltActorRefs||[]).filter(ref=>!unsupportedRefs.has(ref)):[];
+  const ownedActors=[...(matched||sameDay||progressOnly||noEventAdvance?[]:involved),...jobs.values(),
+    ...actors.filter(row=>openingPeople.has(row.name))];
+  const refs=new Set([...frozenOwners,...ownedActors.flatMap(row=>[row.actorRef,row.name]),...openingPeople,...plan.deferredRefs]);
   const corridorBranches=(plan.decisions||[]).map(({actorRef,name,canonAdvance,eventIds,sourceRefs,requiredMaterials})=>({
     actorRef,name,eventIds,sourceRefs,requiredMaterials,
     branch:canonAdvance==='needs_context'?'evidence':canonAdvance==='break'?'break':'hold',
@@ -548,8 +570,13 @@ export function mergeLegacyPrebuiltActorStep(current, {productBefore,productAfte
     }
   }
   const audited=(details.fields||[]).filter(supported);
+  const unsupportedResources=new Set((details.unattributed||[]).filter(([column,attribute])=>
+    column==='11'&&['血量','法力'].includes(attribute)).map(path=>JSON.stringify(path)));
   const inferred=eventFieldChanges(productBefore,productAfter).filter(field=>{
     const [column,key,part]=field.path;
+    // Audited exports can explicitly say a resource change has no source. The legacy
+    // snapshot fallback is for omitted receipts, not for a change the audit rejected.
+    if(column==='11'&&field.path.some((_,i)=>unsupportedResources.has(JSON.stringify(field.path.slice(0,i+1)))))return false;
     if(!supported(field)||['4','16'].includes(column)&&!field.before||
       !Object.hasOwn(productBefore||{},column)||!Object.hasOwn(productAfter||{},column))return false;
     if(column==='9'&&key!=='spiritStoneGrades'&&(!Object.hasOwn(productBefore['9']||{},key)||!Object.hasOwn(productAfter['9']||{},key)))return false;
@@ -558,7 +585,19 @@ export function mergeLegacyPrebuiltActorStep(current, {productBefore,productAfte
     return !audited.some(row=>JSON.stringify(row.path)===JSON.stringify(field.path));
   });
   let result=current;
-  for(const field of [...explicit,...audited.concat(inferred).filter(field=>!field.path.some((_,i)=>blocked.has(JSON.stringify(field.path.slice(0,i+1))))) ]){
+  const legacyOrder=field=>{
+    const [column,,part]=field.path||[];
+    if(column!=='11')return 0;
+    const before=Number(field.before), after=Number(field.after);
+    const rising=Number.isFinite(field.delta)?field.delta>0:(Number.isFinite(before)&&Number.isFinite(after)&&after>before);
+    const falling=Number.isFinite(field.delta)?field.delta<0:(Number.isFinite(before)&&Number.isFinite(after)&&after<before);
+    if(part==='max'&&rising)return -2;
+    if(part==='current'&&falling)return -1;
+    if(part==='max'&&falling)return 1;
+    return 0;
+  };
+  const orderedFields=[...explicit,...audited.concat(inferred).filter(field=>!field.path.some((_,i)=>blocked.has(JSON.stringify(field.path.slice(0,i+1)))))].sort((a,b)=>legacyOrder(a)-legacyOrder(b));
+  for(const field of orderedFields){
     const [column,key,part]=field.path;
     if(column==='13'&&(playerTarget(key)||playerNames.includes(key)))continue;
     if(field.itemDelta!==undefined){
@@ -779,13 +818,23 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
       if(!latest||latest.at<=at)latestActorNode.set(person.name,{id:node.id,at});
     }
   }
+  const earlyDebutMap = ledger?.prequelState?.earlyDebuts && typeof ledger.prequelState.earlyDebuts === 'object'
+    ? ledger.prequelState.earlyDebuts
+    : {};
+  const earlyDebutByName = new Map();
+  for (const row of Object.values(earlyDebutMap)) {
+    if (row && row.name && row.status !== 'merged_into_canon') {
+      earlyDebutByName.set(row.name, row);
+    }
+  }
+  plan.earlyDebutActors = earlyDebutByName;
   const namedExceptions=new Set(decisions.filter(row=>['mutated','uncertain'].includes(row.status)).flatMap(row=>row.actors||[]));
   const player = new Set(Object.entries(characters || {}).filter(([, value]) => value?.id === 'B1' || value?.isPlayer)
     .flatMap(([name, value]) => [name, ...(value.aliases || [])]));
   plan.playerNames = player;
   plan.impacts = impacts;
   plan.changedActors = new Set(plan.impacts.map(row=>row.name));
-  const priorActorNode=new Map(),globalStates=new Map(),partialDependencies=new Map();
+  const priorActorNode=new Map(),globalStates=new Map(),partialDependencies=new Map(),revisedThisTurn=new Set();
   for (const event of events) {
     const data = readEvent(event,true);
     if (!data) return reject(codeOf(event)+' 没有匹配的可用成品');
@@ -817,10 +866,16 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
       const actorDependencies=node.npc.map(person=>priorActorNode.get(person.name)).filter(Boolean);
       for (const person of node.npc) priorActorNode.set(person.name,node.id);
       if (previous.has(node.id)&&prior?.prebuilt!=='partial') {
-        if((answer?.status==='mutated'||answer?.status==='uncertain')&&(npc.length||answer?.reviseWorld)){
-          plan.repair.push({code:data.eventId,formatVersion:data.formatVersion,reason:answer.reason,prior,
-            node,decision:answer,world:answer?.reviseWorld?data.world.entries.filter(row=>row.nodeId===node.id):[],
-            remainingActors:remaining,dependencies:node.dependsOn,continuation:true});
+        const followsRevision=prior?.prebuilt!=='cancelled'&&node.dependsOn.some(id=>revisedThisTurn.has(id));
+        const reviseWorld=answer?.reviseWorld||followsRevision&&prior?.worldApplied;
+        const directRevision=answer?.status==='mutated'||answer?.status==='uncertain';
+        if((directRevision||followsRevision)&&(npc.length||reviseWorld)){
+          const reason=answer?.reason||'已落地的前置节点出现变异，复核本节点及原有收据';
+          plan.repair.push({code:data.eventId,formatVersion:data.formatVersion,reason,prior,
+            node,decision:answer,world:reviseWorld?data.world.entries.filter(row=>row.nodeId===node.id):[],
+            dependencies:node.dependsOn,continuation:true,dependencyReview:!directRevision});
+          states.set(node.id,'repair');
+          revisedThisTurn.add(node.id);
         }
         continue;
       }
@@ -828,12 +883,13 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
         const pointer=pointerPositions.get(data.eventId);
         const reachedMilestoneId=node.milestones?.findLast(step=>pointer?.has(step.id)||step.id===prior?.reachedMilestoneId)?.id;
         if(progressEvents.has(data.eventId)&&!opening&&!reachedMilestoneId&&!confirmations.has(node.id)&&!prior)continue;
-        plan.pending.push({code:data.eventId,node:{...originalNode,npc:originalNode.npc.filter(person=>!completed.has(person.name))},world:[],remainingActors:remaining,worldPending:prior?.worldPending===true,
+        const worldPending=prior?.worldPending===true&&!prior.worldApplied;
+        plan.pending.push({code:data.eventId,node:{...originalNode,npc:originalNode.npc.filter(person=>!completed.has(person.name))},world:[],remainingActors:remaining,worldPending,
           reason:opening?.has(reachedMilestoneId)?'开局时钟已过该里程碑，节点尚未完成':
             reachedMilestoneId&&confirmations.has(reachedMilestoneId)?'已确认阶段进展，本轮无需新增人物补演':
             answer?.reason||(opening?'尚未确认节点已发生':'本轮没有这些人物的补演任务'),prior,reachedMilestoneId});
         states.set(node.id,prior?.prebuilt==='partial'?'partial':'pending');
-        if(prior?.prebuilt==='partial')partialDependencies.set(node.id,{all:originalNode.npc.map(person=>person.name),done:[...completed],worldPending:prior.worldPending===true,mutated:Boolean(prior.impact?.actors?.length)});
+        if(prior?.prebuilt==='partial')partialDependencies.set(node.id,{all:originalNode.npc.map(person=>person.name),done:[...completed],worldPending,mutated:Boolean(prior.impact?.actors?.length)});
         continue;
       }
       const date = parseTimePoint(node.at);
@@ -879,7 +935,33 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
         entry.decision={...entry.decision,resolution:'occurred',at:node.at,title:node.title,
           actors:[...new Set(earlierSlices.map(row=>row.name))],reviseWorld:false,worldDependsOn:[]};
       }
-      const affected = earlierSlices.length>0||['mutated','uncertain'].includes(answer.status) ||
+      const earlyDebutInNode = node.npc.filter((person) => {
+        const rec = earlyDebutByName.get(person.name) || earlyDebutMap[person.canonActorId || canonActorId(person.name)];
+        return Boolean(rec);
+      });
+      if (earlyDebutInNode.length > 0 && entry.decision.status === 'ready' && date !== null) {
+        const earlyNames = earlyDebutInNode.map((p) => p.name);
+        const relocatedNames = earlyDebutInNode
+          .filter((p) => (earlyDebutByName.get(p.name) || earlyDebutMap[p.canonActorId || canonActorId(p.name)])?.relocated)
+          .map((p) => p.name);
+        const earlyReason = relocatedNames.length
+          ? `${relocatedNames.join('、')}已在前传提前出场并离开原著常驻地，按既有存档与实际位置定向修订，严禁复制或拉回原址`
+          : `${earlyNames.join('、')}已在前传提前出场建档，保留其既有档案、玩家关系与前传经历，定向修订本节点`;
+        entry.decision = {
+          ...entry.decision,
+          status: 'mutated',
+          resolution: 'occurred',
+          reason: earlyReason,
+          at: node.at,
+          title: node.title,
+          actors: [...new Set([...(entry.decision.actors || []), ...earlyNames])],
+          reviseWorld: false,
+          worldDependsOn: [],
+        };
+        entry.reason = earlyReason;
+        entry.earlyDebutActors = earlyNames;
+      }
+      const affected = earlyDebutInNode.length>0||earlierSlices.length>0||['mutated','uncertain'].includes(answer.status) ||
         sceneActors.length>0 || (exceptionMode&&event.timingChange) ||
         dependencies.some(id => ['repair','repaired','cancelled'].includes(states.get(id)) || partialDependencies.get(id)?.mutated);
       if(earlierSlices.length&&answer.status==='ready'&&!sceneActors.length&&!event.timingChange&&
@@ -899,21 +981,28 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
         const prior=partialDependencies.get(id),own=node.npc.filter(person=>prior?.all.includes(person.name));
         return !prior || prior.worldPending || entry.world.length>0 || !own.length || own.some(person=>!prior.done.includes(person.name));
       };
-      if (dependencies.some(blockedDependency) ||
-        (!needsRepair && !exceptionMode && event.timingChange)) return reject(node.id+' 的前提或依赖尚未核定');
+      const blocked = dependencies.find(blockedDependency);
+      if (blocked) {
+        const reason = '等待前置节点「'+blocked+'」确认';
+        plan.pending.push({...entry,reason,decision:{status:'pending',reason},world:[]});
+        states.set(node.id, 'pending');
+        continue;
+      }
+      if (!needsRepair && !exceptionMode && event.timingChange) return reject(node.id+' 的前提或依赖尚未核定');
       const exact=!eventOpen&&Array.isArray(answer.adjustments)&&
         answer.adjustments.every(item=>latestActorNode.get(item?.name)?.id===node.id)&&
         answer.adjustments.every(item=>data.eventDetails?.some(detail=>detail.nodeId===node.id&&
           detail.name===item?.name&&detail.knownBaseline&&detail.fields?.some(field=>field.path?.join('.')==='26'&&field.delta===item.beforeAmount)))&&
         !dependencies.some(id=>['repair','repaired','cancelled'].includes(states.get(id)))&&
         applyExactPrebuiltAdjustment(entry,answer,boundary.storyAnalysis);
+      const partial = remaining.length > 0 || worldPending;
+      states.set(node.id, partial ? 'partial' : exact ? 'repaired' : needsRepair ? 'repair' : 'applied');
+      if(partial)partialDependencies.set(node.id,{all:originalNode.npc.map(person=>person.name),done:[...completed,...npc.map(person=>person.name)],worldPending,mutated:needsRepair});
+      if(needsRepair&&!entry.clipOnly)revisedThisTurn.add(node.id);
       if(exact){
-        states.set(node.id,'applied');
         plan.ready.push(exact);
         continue;
       }
-      states.set(node.id, remaining.length||worldPending?'partial':needsRepair?'repair':'applied');
-      if(remaining.length||worldPending)partialDependencies.set(node.id,{all:originalNode.npc.map(person=>person.name),done:[...completed,...npc.map(person=>person.name)],worldPending,mutated:needsRepair});
       if(needsRepair)entry.dependencies=dependencies;
       (needsRepair ? plan.repair : plan.ready).push(entry);
     }
@@ -950,8 +1039,11 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
         const prior=saved.find(row=>row.nodeId===original.id);
         const pending=plan.pending.find(row=>row.code===data.eventId&&row.node.id===original.id);
         if(pending)plan.pending=plan.pending.filter(row=>row!==pending);
+        const partial=prior?.prebuilt==='partial';
         plan.repair.push({code:data.eventId,formatVersion:data.formatVersion,reason,prior,
-          effectiveAt:parseTimePoint(boundary.range.end),remainingActors:original.npc.filter(person=>!names.includes(person.name)&&!prior?.actors?.includes(person.name)).map(person=>person.name),worldPending:prior?.worldPending===true,
+          effectiveAt:parseTimePoint(boundary.range.end),
+          remainingActors:partial?original.npc.filter(person=>!names.includes(person.name)&&!prior.actors?.includes(person.name)).map(person=>person.name):[],
+          worldPending:partial&&prior.worldPending===true&&!prior.worldApplied,
           node:{...original,at,npc:original.npc.filter(person=>names.includes(person.name))},world:[],
           decision:{status:'mutated',resolution:'occurred',at,title:original.title,reason,actors:names,reviseWorld:false,worldDependsOn:[]},
           continuation:true});
@@ -961,7 +1053,8 @@ export function planPrebuiltTurn({ boundary, ledger, characters, beforeStateRows
     const canContinue=data.formatVersion===6 && (!scoped || jobs.some(job=>job.eventIds?.includes(data.eventId))) && saved.some(node=>node.prebuilt==='applied') && !old?.resolved && coveredTo!==null && coveredTo<end;
     if (canContinue && (event.timingChange || saved.some(node=>node.actors?.some(name=>
       (changedInScene.has(name)||influenced.has(name)||player.has(name))&&!plan.repair.some(row=>row.code===data.eventId&&row.node.npc.some(person=>person.name===name)))))) return null;
-    plan.events.push({ event:data===event.prebuilt?event:{...event,prebuilt:data}, previous: saved, code: data.eventId, continueStory:canContinue });
+    plan.events.push({ event:data===event.prebuilt?event:{...event,prebuilt:data}, previous: saved, code: data.eventId,
+      continueStory:canContinue, previouslyResolved:old?.resolved===true });
   }
   // An unfinished node only needs a prefix when a confirmed mutation affects that actor.
   if(exceptionMode&&scoped&&sceneClock){
@@ -1069,7 +1162,7 @@ function validateRepairBoundary(value, rows, context) {
     const at = parseTimePoint(row.at);
     if ((old.dependencies || old.node.dependsOn).some(id => unfinished.has(id)) ||
         !text(row.title) || !/^\d{4}\.\d{2}\.\d{2}$/u.test(row.at) || at === null || end === null ||
-        at > end || (start !== null && at + 1439 < start) ||
+        at > end || (!old.continuation && start !== null && at + 1439 < start) ||
         !Array.isArray(row.actors) || new Set(row.actors).size !== row.actors.length ||
         row.actors.some(name => !names.includes(name)) ||
         !Array.isArray(withdrawn)||new Set(withdrawn).size!==withdrawn.length||
@@ -1444,7 +1537,7 @@ async function completeDirectProfiles(plan, host, context) {
         const result=await runPrebuiltTask(host,{...context,failures:undefined,profileCompletion:true,groupIds:[node.id+':profile']},
           PREBUILT_REPAIR_STAGES.commit,name,{missing,node:{id:node.id,at:node.at,evidence:node.evidence},
             source:{title:source?.title},person:profile(columns),previous:profile(old),prose:person.prose,biography:person.biography},
-          PREBUILT_PROFILE_ESTIMATE_RULE+'只填写 missing 中有依据的字段。资料不足的字段省略。返回 JSON 对象，例如 {"地点":"五里坡"}。沿用已知前态和现有地名。',
+          PREBUILT_PROFILE_ESTIMATE_RULE+'本次只补 missing 所列字段，依上法沿用前态或合理估算，无据不臆造。只返回 JSON 对象，例如 {"地点":"五里坡"}。',
           (value,reject)=>{
             if(!isRecord(value)||Object.keys(value).some(key=>!missing.includes(key)))
               return reject('只填写缺失的 '+missing.join('、'));
@@ -1484,11 +1577,21 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
   const activeWorldEvents=host?.activeWorldEvents ? await host.activeWorldEvents(start) : '';
   const shared = {start,end,story:storyText || '',turnAdvanceTier:plan.eligibility?.turnAdvanceTier,
     ...(activeWorldEvents?{activeWorldEvents}:{})};
-  const affected = plan.repair.map(({node,reason,world,dependencies,decision})=>({
-    id:node.id,at:node.at,title:node.title,reason,evidence:node.evidence,requires:node.requires,
-    dependencies,actors:node.npc.map(person=>person.name),world:world.map(item=>item.title),
-    priorDecision:decision,
-  }));
+  const confirmedPredecessors = new Map((plan.events || []).flatMap(({previous})=>(previous || [])
+    .filter(row=>['repaired','cancelled'].includes(row.prebuilt)||row.impact?.actors?.length)
+    .map(row=>[row.nodeId,{id:row.nodeId,status:row.prebuilt,reason:row.handling,
+      facts:row.contributions?.filter(source=>source.status==='applied'&&row.impact?.actors?.includes(source.name))
+        .map(source=>source.prose).filter(Boolean)}])));
+  for(const row of plan.ready.filter(row=>row.exactAdjustment)){
+    confirmedPredecessors.set(row.node.id,{id:row.node.id,status:'repaired',reason:row.reason,
+      facts:row.decision.adjustments.map(adjustment=>adjustment.actualText)});
+  }
+  const affected = plan.repair.map(({node,reason,world,dependencies,decision})=>{
+    const predecessors=(dependencies || node.dependsOn || []).map(id=>confirmedPredecessors.get(id)).filter(Boolean);
+    return {id:node.id,at:node.at,title:node.title,reason,evidence:node.evidence,requires:node.requires,
+      dependencies,actors:node.npc.map(person=>person.name),world:world.map(item=>item.title),
+      priorDecision:decision,...(predecessors.length?{confirmedPredecessors:predecessors}:{})};
+  });
   const declared = {nodes:plan.repair.map(({node,decision})=>({...decision,id:node.id,status:decision?.resolution}))};
   const replay = context.replay;
   const selectedBoundary = replay?.mode !== 'continue' && replay?.stages?.includes(boundary);
@@ -1498,7 +1601,7 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
   const boundaryUnits=affected.map(row=>({row,ids:[row.id],dependencies:row.dependencies||[]}));
   const batchRows = !selectedBoundary && checked && !hasBoundaryCheckpoint ? checked :
     await runPrebuiltBoundaryBatches(host,context,'',shared,'affected',boundaryUnits,
-      '根据正文、原有变异和已确认依赖逐项确定边界。只输出JSON {nodes:[{id,status,reason,at,title,actors,withdrawnActors,reviseWorld,worldDependsOn,clearedActors}]}。status=occurred、cancelled或pending。取消或待定只写id、status和原因。已发生用单日YYYY.MM.DD，actors只列实际需改的原人物，withdrawnActors只列明确未参加的原人物，与actors不重叠。reviseWorld只在世界大事受影响时为true，已有事件确认收束也属于影响。worldDependsOn列大事需要等待的修订人物。clearedActors只列有证据表明该人物偏离已消解者。不得把前提未成立的后续写成已发生。'+WORLD_EVENT_CLOSURE_RULE+"\n"+WORLD_EVENT_OPPORTUNITY_RULE,
+      '以本轮正文、本档原有变异和已确认依赖为准逐项定界（已改写的按实际经过，前提未成立的后续不得写成已发生）。只输出JSON {nodes:[{id,status,reason,at,title,actors,withdrawnActors,reviseWorld,worldDependsOn,clearedActors}]}。status取occurred、cancelled或pending；cancelled/pending只填id、status和reason。occurred用单日YYYY.MM.DD，actors只列确需修订的原人物，withdrawnActors只列确证未参加的原人物，两者不重叠。reviseWorld仅在世界大事受影响（含已有事件确认收束）时为true；worldDependsOn列大事须等待的修订人物；clearedActors只列有据表明偏离已消解者。'+WORLD_EVENT_CLOSURE_RULE+"\n"+WORLD_EVENT_OPPORTUNITY_RULE,
       (value,ids)=>validateRepairBoundary(value,ids.map(id=>repairById.get(id)),context));
   if (!batchRows) return null;
   const rows=validateRepairBoundary({nodes:batchRows},plan.repair,context);
@@ -1517,6 +1620,7 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
   for (const old of plan.repair) {
     const row = byId.get(old.node.id);
     if (row.status !== 'occurred') {
+      if(old.dependencyReview&&row.status==='pending')continue;
       const actors = old.node.npc.map(person=>person.name);
       actors.forEach(name=>invalidated.add(name));
       next[row.status].push({...old,reason:row.reason,impact:{actors,clearedActors:[]},world:[],
@@ -1526,8 +1630,10 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
     }
     const withdrawn=old.node.npc.filter(person=>row.withdrawnActors.includes(person.name));
     withdrawn.forEach(person=>invalidated.add(person.name));
-    const remainingNpc=old.node.npc.filter(person=>!row.withdrawnActors.includes(person.name));
+    const remainingNpc=old.node.npc.filter(person=>!row.withdrawnActors.includes(person.name)&&
+      (!old.dependencyReview||row.actors.includes(person.name)));
     const names=remainingNpc.map(person=>person.name).filter(name=>row.actors.includes(name)||invalidated.has(name));
+    if(old.dependencyReview&&!names.length&&!withdrawn.length&&!row.reviseWorld)continue;
     const pointer = {id:row.id,eventId:old.code,at:row.at,title:row.title,reason:row.reason,dependencies:old.dependencies};
     for (const original of remainingNpc) {
       if (!names.includes(original.name)) continue;
@@ -1550,7 +1656,11 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
       else if(!old.clipOnly)invalidated.add(original.name);
     }
     if (row.reviseWorld) worldInputs.push({...pointer,original:old.world,dependsOn:row.worldDependsOn});
+    // A revision of a saved contribution can describe its original date while applying its delta now.
+    const earlierContinuation=old.continuation&&parseTimePoint(row.at)<parseTimePoint(start);
     next.ready.push({...old,reason:row.reason,repaired:!old.clipOnly,withdrawn,withdrawWorld:row.reviseWorld,
+      ...(old.dependencyReview&&!row.reviseWorld?{world:[]}:{}),
+      ...(earlierContinuation?{effectiveAt:parseTimePoint(end)}:{}),
       impact:{actors:old.clipOnly?[]:[...names,...row.withdrawnActors],clearedActors:row.clearedActors},
       node:{...old.node,at:row.at,title:row.title,npc:remainingNpc}});
   }
@@ -1562,7 +1672,7 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
     const headings=nodes.map(node=>node.id+' 用「### ['+(node.sceneClock||node.at)+'@实际地点]」').join('；');
     const prose=await runPrebuiltTask(host,{...context,diagnosticNodeIds:nodes.map(node=>node.id)},actor,name,
       {...shared,name,...material,priorImpact:plan.impacts?.find(row=>row.name===name)},
-      '只修订指定NPC的视角正文与生平，不生成变量。只返回 JSON {nodes:[{id,person:{name,prose,biography,storyThrough,presentAtEnd,presenceEvidence}}]}。有 changeBasis 时，只复核变异触及的记录及依据。按节点顺序，基于成品和确认的事实修订；不另补空白期，不把取消或未到的节点写成已发生。带stopAt的进行中事件只写到本轮正文时刻。livePrefix=true 表示节点未完成：在场者以玩家正文确认的交互为准；offstage=true 时按本人的该节点成品裁切到相同时间，只写截至此刻有依据的经历，不补造与玩家的交互，省略presentAtEnd。两者都禁止写未完成的结局及后续。prose是本轮新增片段；若有priorActual，只承接进storyThrough，不再写进prose或本次生平。只有明确还在玩家结束场景时填presentAtEnd=true，明确离开或不在时填false，两者都给presenceEvidence逐字正文，无法确认就省略。v6的storyThrough为该事件单段累计正文，只有一个标题；若与prose相同，可填storyThroughIsProse=true。不得重复更早事件。prose首行按模板填写，将「实际地点」换成此人所在地点：'+headings+'。',
+      '只修订指定NPC视角正文与生平，不生成变量。只返回 JSON {nodes:[{id,person:{name,prose,biography,storyThrough,presentAtEnd,presenceEvidence}}]}。按节点顺序，以本轮正文与已确认事实为先修订成品（保留已改写部分、不硬拉回原样），只写本人亲历或可获知的见闻，不跨场景读心；有 changeBasis 时仅复核受变异触及的记录及依据。不另补空白期，不把取消或未到节点写成已发生；带 stopAt 的进行中事件止于本轮时刻。livePrefix=true 表示节点未完：在场者以玩家正文确认交互为准；offstage=true 按本人成品承接并裁切至相同时刻，只写此刻有据经历，不补造与玩家交互，省略 presentAtEnd；两者均禁写未完成结局与后续。prose 仅为本轮新增片段，有 priorActual 时只承接进 storyThrough，不重复写入 prose 或本次生平。仅当正文明确还在玩家结束场景填 presentAtEnd=true、明确离场或不在填 false，均附 presenceEvidence 逐字正文，存疑则省略。v6 的 storyThrough 为本事件单段累计正文且仅一个标题（与 prose 相同可填 storyThroughIsProse=true），不重复更早事件。prose 首行按模板把「实际地点」换为此人实际所在：'+headings+'。',
       (value,reject)=>{
         if(!Array.isArray(value?.nodes)||value.nodes.length!==nodes.length)return reject('nodes 必须是数组，每个请求节点各返回一条');
         const results=new Map(value.nodes.map(row=>[row?.id,row?.person]));
@@ -1619,7 +1729,7 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
         previousNodeId:previousId,previousColumns:previous?projectCharacterColumns(previous):undefined,
         previousVariables:accepted.at(-1)?.person.variables,
         ...(material.ordinarySettlement?{ordinarySettlement:material.ordinarySettlement}:{}),
-      },'只从已确认的本节点NPC视角正文提取变化，在previousColumns上叠加。previousVariables仅供核对已发生变化，不重发物品、不重算前节点，不从累计正文或原著推断额外变化。livePrefix只保存已亲历片段的变量，禁止提前兑现节点终态；第16列用此人最后实际动作和地点。staticIdentity仅补身份基础，不能引入后来物品、经历或修为。没有变化返回空variables。只返回JSON {variables,columns,ordinaryDelta}，v6必须返回完整继承终态columns；第0列填null，第9及第11列用JSON对象。已有普通结算的字段保留；若本节点确有已结算之后的净变化，按variables格式附ordinaryDelta，前值、终值与档案相符。禁止写入玩家变量。'+prebuiltVariableReply,
+      },'只从本节点已确认NPC视角正文提取确已落地的变化，在 previousColumns 上叠加；计划、传闻或未到后续一律不提前落账。previousVariables 仅用于核对已变项，不重发物品、不重算前节点，不从累计正文或原著补推额外变化。livePrefix 只落已亲历片段的变化，禁止提前兑现节点终态；第16列写此人此刻最后实际动作与地点；staticIdentity 仅补基础身份，不带入后续物品、经历或修为。无变化时 variables 返回 []。只返回 JSON {variables,columns,ordinaryDelta}，v6 须返回完整继承终态 columns（第0列填 null，第9、11列用 JSON 对象）。已普通结算字段保持不变；仅当本节点在结算之后确有新增净变化时，按 variables 格式附 ordinaryDelta 且前值终值与档案一致。禁止写入玩家变量。\n'+EQUIPMENT_ITEM_UNIT_RULE+'\n'+prebuiltVariableReply,
       (value,reject)=>{
         if(!Array.isArray(value?.variables))return reject('variables 必须是逐笔变化数组，每项含 kind、action、column、subject、value、previousValue、terminalValue、evidence；无变化返回 []');
         if(value.ordinaryDelta!==undefined&&!Array.isArray(value.ordinaryDelta))
@@ -1684,7 +1794,7 @@ export async function repairPrebuiltTurn(plan, host, context = {}) {
       .map(({id,person})=>({id,name:person.name,prose:person.prose}));
     const groupContext=worldGroups.length>1?{...context,groupIds:nodes.map(row=>row.id)}:context;
     return runPrebuiltTask(host,groupContext,world,'',{...shared,nodes,outcomes},
-    '只修改本组节点的世界大事。按每个节点的dependsOn人物、已核验正文及当前世界局势核对实际影响。只输出 JSON {nodes:[{id,world:[{nodeId,title,scope,prose,action,previousId,effect,estimatedEnd,endCondition,endsAt,endedAt,eventCategory,extensionEvidence,extendedAt,extensionUntil}]}]}。已有大事确有进展填 update，确认结束填 resolve，并引用现有编号 previousId。同一场冲突的夺哨、约战、胜负和撤离沿用原编号，撤离等结案补充保留已确认的胜负。独立发生的新局势或玩家确实可参与的重要主线、限时机缘填 add；开放条件与实际关闭时点有据即记录。未变化不给记录。只有明确按时结束的影响才填 endsAt，预计日期用 estimatedEnd；当场结束的单次消息填 endedAt。'+WORLD_EVENT_CLOSURE_RULE+"\n"+WORLD_EVENT_OPPORTUNITY_RULE,
+    '只修订本组节点的世界大事。据各节点 dependsOn 人物的已核验正文与当前局势核对已成立公共影响（已确认改写优先于原著预制，密谋不写成公开消息，未兑现计划不提前落账）。只输出 JSON {nodes:[{id,world:[{nodeId,title,scope,prose,action,previousId,effect,estimatedEnd,endCondition,endsAt,endedAt,eventCategory,extensionEvidence,extendedAt,extensionUntil}]}]}。已有大事确有进展填 update、确已结束填 resolve 并填原编号 previousId；同场冲突的夺哨、约战、胜负与撤离沿用原编号，结案补充保留已确认胜负。独立新局势或玩家确可参与的重要主线、限时机缘填 add，有据记录开放条件与关闭时点；无新变化不输出记录。明确按时结束填 endsAt，预计用 estimatedEnd，当场结束的单次消息填 endedAt。'+WORLD_EVENT_CLOSURE_RULE+"\n"+WORLD_EVENT_OPPORTUNITY_RULE,
     value=>{
       if (!Array.isArray(value?.nodes) || value.nodes.length!==nodes.length) return null;
       const results=new Map(value.nodes.map(row=>[row?.id,row?.world]));
@@ -1751,6 +1861,32 @@ export function calculatePrebuiltVariableRange(rows, {start, end, appliedNodeIds
     changes:[...fields.values()].filter(row=>row.previousValue===undefined || row.terminalValue===undefined || row.previousValue!==row.terminalValue)}]))};
 }
 
+function cumulativeStoryWithActualPrefix(event, name, latest, currentNodes, previousNodes, cancelledNodes, to) {
+  const pieces=[];
+  let changed=false;
+  for(const original of event.prebuilt.nodes){
+    const product=original.npc.find(person=>person.name===name);
+    if(!product)continue;
+    const current=currentNodes.get(original.id);
+    const person=current?.node.npc.find(row=>row.name===name);
+    const saved=previousNodes.get(original.id);
+    const receipt=saved?.contributions?.find(row=>row.name===name&&!row.livePrefix);
+    const withdrawn=cancelledNodes.has(original.id)||current?.withdrawn?.some(row=>row.name===name)||
+      !person&&receipt?.status==='withdrawn';
+    const revised=person ? current.repaired&&(!current.impact||current.impact.actors.includes(name)) :
+      saved?.impact?.actors?.includes(name)||saved?.prebuilt==='repaired'&&saved.actors?.includes(name);
+    if(original.id!==latest.node.id&&(withdrawn||revised))changed=true;
+    if(!withdrawn){
+      const prose=person?.prose || (receipt?.status==='applied'?receipt.prose:undefined) ||
+        (!revised&&saved?.actors?.includes(name)?product.prose:undefined);
+      if(text(prose))pieces.push(prose.replace(/^### +\[[^\]\r\n]+\][ \t]*\r?\n/u,'').trim());
+    }
+    if(original.id===latest.node.id)break;
+  }
+  const place=latest.person.prose.match(/^### +\[[^@\]\r\n]+@([^\]\r\n]+)\]/u)?.[1];
+  if(changed&&pieces.length&&place)return formatPrebuiltStory(event.time_start,to,place,pieces);
+}
+
 export function buildPrebuiltPayload(plan, end, range) {
   const actorRows = new Map();
   const cumulativeEvents=new Set(plan.events.filter(({event})=>event.prebuilt?.formatVersion===6).map(({code})=>code));
@@ -1787,6 +1923,11 @@ export function buildPrebuiltPayload(plan, end, range) {
       const base=columnsByActor.get(person.name);
       const carried=carryAdjustedWhiteValues(person,rawByActor.get(person.name),base);
       let adjusted=repairCarriedBreakthrough(carried,base,op=>evidenceIn(op.evidence,source)?op.evidence:null);
+      if(adjusted!==carried){
+        const attributes=Object.keys(adjusted.columns['11']).filter(key=>adjusted.columns['11'][key]!==carried.columns['11'][key]);
+        repairedFields.set(JSON.stringify([row.node.id,person.name]),eventSourceRecord(row.code,row.node,adjusted,{before:base})
+          .fields.filter(field=>field.path[0]==='11'&&attributes.includes(field.path[1])));
+      }
       if(adjusted.columns){
         const product=person.columns?.['4'];
         const current=carryCharacterStatus(base?.['4'],row.repaired||row.livePrefix?undefined:
@@ -1795,8 +1936,6 @@ export function buildPrebuiltPayload(plan, end, range) {
         if(typeof current==='string'&&current!==adjusted.columns['4'])adjusted={...adjusted,columns:{...adjusted.columns,4:current}};
         if(typeof product==='string')productStatusByActor.set(person.name,product);
       }
-      if(adjusted!==carried)repairedFields.set(JSON.stringify([row.node.id,person.name]),
-        eventSourceRecord(row.code,row.node,adjusted,{before:base}).fields.filter(field=>field.path[0]==='11'));
       if(person.columns)rawByActor.set(person.name,person.columns);
       if(adjusted.columns)columnsByActor.set(person.name,adjusted.columns);
       return adjusted;
@@ -1845,6 +1984,11 @@ export function buildPrebuiltPayload(plan, end, range) {
   for (const {event,code,previous,continueStory} of plan.events) {
     if (!cumulativeEvents.has(code)) continue;
     const newNodes=new Map(entries.filter(row=>row.code===code).map(row=>[row.node.id,row]));
+    const previousNodes=new Map(previous.map(row=>[row.nodeId,row]));
+    const cancelledNodes=new Set([...previous.filter(row=>row.prebuilt==='cancelled').map(row=>row.nodeId),
+      ...plan.cancelled.filter(row=>row.code===code).map(row=>row.node.id)]);
+    const hasRevisions=cancelledNodes.size>0||[...newNodes.values()].some(row=>row.repaired)||
+      previous.some(row=>row.prebuilt==='repaired'||row.impact?.actors?.length);
     const reached=new Set([...previous.filter(node=>node.prebuilt==='applied').map(node=>node.nodeId),...newNodes.keys()]);
     const latest=new Map();
     for (const original of event.prebuilt.nodes) if (reached.has(original.id)) {
@@ -1858,10 +2002,13 @@ export function buildPrebuiltPayload(plan, end, range) {
       if (!continueStory && !actorRows.get(name)?.eventIds.has(code)) continue;
       const actor=getActor(name);
       const revised=actor.repaired;
-      const final=closed && !revised && event.prebuilt.finalStories.find(row=>row.name===name && row.nodeId===node.id);
+      const entry=newNodes.get(node.id);
+      const changedLatest=entry?.livePrefix||entry?.clipOnly||entry?.repaired&&(!entry.impact||entry.impact.actors.includes(name));
       actor.eventIds.add(code);
       const to=closed?event.time_end:end;
-      const body=final?.body||person.storyThrough;
+      const corrected=hasRevisions&&!changedLatest&&cumulativeStoryWithActualPrefix(event,name,{node,person},newNodes,previousNodes,cancelledNodes,to);
+      const final=closed && !revised && event.prebuilt.finalStories.find(row=>row.name===name && row.nodeId===node.id);
+      const body=corrected||final?.body||person.storyThrough;
       actor.stories.push({code,body,from:node.at,to,singleRange:(body.match(/^### +\[/gm)||[]).length===1,
         needsTail:false});
     }
@@ -1958,11 +2105,11 @@ export function buildPrebuiltPayload(plan, end, range) {
     original: node.evidence, actors: [...new Set([...(prior?.actors||[]),...(state==='todo'?[]:node.npc.map(person => person.name))])]
       .filter(name=>!withdrawn.some(person=>person.name===name)), handling: reason,
     ...((contributions.get(node.id)||liveContributions.get(node.id))?.length?{contributions:contributions.get(node.id)||liveContributions.get(node.id)}:{}),
-    ...(remainingActors.length?{pendingActors:remainingActors}:{}),...(worldPending?{worldPending:true}:{}),
+    pendingActors:remainingActors,worldPending,
     ...(impact||prior?.impact?{impact:impact||prior.impact}:{}),
     ...(prior?.worldApplied||world.length||withdrawWorld?{worldApplied:Boolean(world.length||prior?.worldApplied&&!withdrawWorld)}:{}),
   }));
-  const progress = plan.events.filter(({code})=>!plan.deferredEventIds?.includes(code)).map(({ event, code, previous }) => {
+  const progress = plan.events.filter(({code})=>!plan.deferredEventIds?.includes(code)).map(({ event, code, previous, previouslyResolved }) => {
     const done = entries.filter(row => row.code === code&&!row.livePrefix), cancelled = plan.cancelled.filter(row => row.code === code);
     const live = entries.filter(row=>row.code===code&&row.livePrefix);
     const pending = plan.pending.filter(row => row.code === code);
@@ -1972,7 +2119,7 @@ export function buildPrebuiltPayload(plan, end, range) {
     const partial=done.some(row=>row.remainingActors?.length||row.worldPending);
     const pointerReachedEnd=plan.pointerPositions?.get(code)?.has(event.prebuilt.nodes.at(-1)?.id);
     const cancelledNodes=new Set([...cancelled.map(row=>row.node.id),...previous.filter(n=>n.prebuilt==='cancelled').map(n=>n.nodeId)]);
-    const closed = !pending.length && !partial && (pointerReachedEnd||event.prebuilt.nodes.every(n=>cancelledNodes.has(n.id))||
+    const closed = !pending.length && !partial && (previouslyResolved||pointerReachedEnd||event.prebuilt.nodes.every(n=>cancelledNodes.has(n.id))||
       !pointer&&entrySpan(event).max <= parseTimePoint(end));
     const liveChanges=[...new Set(live.map(row=>pending.find(item=>item.node.id===row.livePrefix)).filter(row=>row?.impact?.actors?.length).map(row=>row.reason).filter(Boolean))];
     const changed = done.some(row => row.repaired) || cancelled.length > 0 || liveChanges.length>0 ||
@@ -2121,6 +2268,7 @@ function compileNativeItem(native) {
   }
   if(typeof native.isNatal==='boolean') item.isNatal=native.isNatal;
   if(native.treasureSet===true)item.treasureSet=true;
+  if(native.equipmentSetUnit===true&&native.treasureSet===true&&Number(native['5'])===1)item.equipmentSetUnit=true;
   if(cleanText(native.treasureSetId))item.treasureSetId=native.treasureSetId;
   return item;
 }
@@ -2223,6 +2371,8 @@ export function compilePrebuiltNewActor(id, actor, reportIssue = () => {}) {
     }
     inventory.push(item);
   }
+  const owner = { 2: realm[0].replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*%\s*[）)]\s*$/u, '') };
+  let legacyShield = false;
   for (const group of equipmentGroups) {
     const changedEquipment=(actor.variables||[]).some(op=>op.kind==='equipment');
     const slots = Object.hasOwn(notes.equipment,group)?notes.equipment[group]:changedEquipment?null:[], layout = getEquipmentSlots(group);
@@ -2233,13 +2383,20 @@ export function compilePrebuiltNewActor(id, actor, reportIssue = () => {}) {
       const raw = slots[index];
       if (raw == null) { equipment[group].push(null); continue; }
       const item = assignItem(raw, compileNativeItem(raw));
-      const owner = { 2: realm[0].replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*%\s*[）)]\s*$/u, '') };
-      if (!item || !equipmentEligibility(owner, group, index, item).allowed)
+      const heldInOldGroup = ['armor','treasure'].includes(group) && isHeldShield(item) &&
+        equipmentEligibility(owner, 'weapon', getEquipmentSlots('weapon')[0].index, item).allowed;
+      if (!item || !heldInOldGroup && !equipmentEligibility(owner, group, index, item).allowed)
         return invalid('第 9 列 equipment.'+group+'['+index+'] 的物品格式、数量或槽位不符');
+      legacyShield ||= heldInOldGroup;
       equipment[group].push(item);
     }
   }
   const remarks = { isBonded: false, inventory, equipment };
+  if (legacyShield) {
+    const projected = normalizeEquipmentLayout(equipment, {version:1, owner});
+    remarks.equipment = projected.equipment;
+    inventory.push(...projected.overflow.map(entry=>entry.item));
+  }
   if (notes.spiritStoneGrades!==undefined) {
     if (!isRecord(notes.spiritStoneGrades) || Object.entries(notes.spiritStoneGrades).some(([grade,amount])=>
       !['中品','上品','极品'].includes(grade)||stoneBalance(amount)===null)) return invalid('第 9 列 spiritStoneGrades 须按品级写非负整数余额');
@@ -2471,6 +2628,14 @@ export function compilePrebuiltTerminalActor(target, actor, oldRemarks, options=
   if (!reconcile(items(inventory,equipment),items(nextRemarks.inventory,nextRemarks.equipment),
     prebuiltItemIdentity, 'I_'+target.id+'_') ||
     !reconcile(skills,nextRemarks.skills,row=>row?.['1'],'S_'+target.id+'_')) return null;
+  const skillLoss=new Set((actor.variables||[]).filter(op=>op.kind==='skill'&&String(op.column)==='9'&&
+    ['remove','lose'].includes(op.action)&&text(op.evidence)).map(op=>op.subject));
+  const updatedSkills=new Map(nextRemarks.skills.map(skill=>[skill['1'],skill]));
+  nextRemarks.skills=[...skills.flatMap(skill=>{
+    const update=updatedSkills.get(skill['1']);
+    if (update) { updatedSkills.delete(skill['1']); return [{...skill,...update}]; }
+    return skillLoss.has(skill['1'])?[]:[structuredClone(skill)];
+  }),...updatedSkills.values()];
   const remarks={...oldRemarks,...nextRemarks,isBonded:oldRemarks.isBonded??false};
   if (oldRemarks.spiritStoneGrades!==undefined || nextRemarks.spiritStoneGrades!==undefined) {
     remarks.spiritStoneGrades={...(prebuiltObject(oldRemarks.spiritStoneGrades)||{}),...(nextRemarks.spiritStoneGrades||{})};

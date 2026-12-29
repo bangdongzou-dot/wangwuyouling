@@ -1,7 +1,7 @@
 {
   "name": "fanren-standalone",
   "private": true,
-  "version": "1.2.1",
+  "version": "1.4.2",
   "description": "凡人修仙传 · 原著补演（独立桌面版）",
   "author": "原著补演",
   "main": "electron/main.cjs",
@@ -19,6 +19,7 @@
     "android": "node scripts/make-android.mjs",
     "version:make": "node scripts/make-version.mjs",
     "publish": "node scripts/publish.mjs",
+    "sign:pc": "node scripts/pc-update/sign.cjs",
     "release": "npm run build && electron-builder --win --x64 --dir && electron-builder --win --x64 && node scripts/make-android.mjs && node scripts/publish.mjs",
     "check:undef": "node scripts/check-undef.mjs"
   },
@@ -41,10 +42,13 @@
       "dist/**/*",
       "electron/main.cjs",
       "electron/preload.cjs",
+      "electron/pc-update.cjs",
+      "electron/pc-release-public.pem",
       "build-info.json",
       "package.json"
     ],
     "asar": true,
+    "afterPack": "scripts/pc-update/after-pack.cjs",
     "win": {
       "signAndEditExecutable": false,
       "target": [

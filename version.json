@@ -6,12 +6,20 @@
     "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
     "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
   },
-  "version": "1.4.1",
+  "version": "1.4.2",
   "url": "https://raw.githubusercontent.com/bangdongzou-dot/wangwuyouling/main/index.html",
-  "sha256": "658a0de5298d9041cbfdfd8f0509c4aee01a22a03757e939889baa87804e5166",
-  "size": 52277212,
+  "sha256": "a7b752415432a366b4a306de12be5bd60d9b8afada5b8f7d167dc531543f7d88",
+  "size": 52303482,
   "notes": "",
   "changelog": [
+    {
+      "version": "1.4.2",
+      "date": "2026-12-30",
+      "items": [
+        "【修复】彻底重构 335 条内置预制原著成品（E-001 ～ E-335）的变量增量与审计字段：明确区分「终态覆盖项」与「实质增量项」，全量消除未归因缺口与旧版体质错位残留，并修复同境界白值倒退与灵根前后不一致；升级后自动同步新版内置预制成品。",
+        "【修复】修复跨多节点原著补演落地时白值突破仅涨上限不涨当前值，以及年龄、位置、内心想法与目标滞留在旧节点的问题。"
+      ]
+    },
     {
       "version": "1.4.1",
       "date": "2026-12-30",
@@ -705,5 +713,5 @@
       ]
     }
   ],
-  "releasedAt": "2026-12-29T17:05:40.739Z"
+  "releasedAt": "2026-12-29T17:48:35.798Z"
 }

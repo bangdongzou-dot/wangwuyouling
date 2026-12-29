@@ -356,14 +356,138 @@ async function frCanonSetTurnPending(logId,status,reason,storyTurn){
     await db.archives.put(archive);
   });
 }
+
+// 正文没有结束时刻时，边界已经从同一篇正文判定了终点。只在整轮事务提交时
+// 沿用这次判断。保留变量写出的详细地点和坐标，显式时刻及走得更远的存档不动。
+function frCanonAlignInferredClock(state, inferred, ledgerTime) {
+  if (!inferred || inferred !== ledgerTime) return;
+  const row = ceWorldTimeLocationRow(state);
+  if (typeof row?.['0'] !== 'string') return;
+  const target = ceParseAuthoritativeTimeLocation(inferred).timeText;
+  const actual = ceParseAuthoritativeTimeLocation(row['0']).timeText;
+  const a = wtParseTimelinePointStrict(actual), b = wtParseTimelinePointStrict(target);
+  if (a?.hasMinute && b?.hasMinute && a.minuteIndex < b.minuteIndex && row['0'].trimStart().startsWith(actual)) {
+    row['0'] = target + row['0'].trimStart().slice(actual.length);
+  }
+}
+
+// 旧档可能出现玩家钟 09:05、已提交的补演钟 09:10。若下一轮明确到 09:08，
+// 且同一事件经判定没有新进度，只需记录这一轮已核对，不能让补演钟倒走或再清一次欠账。
+function frCanonCoveredClockPlan(archive, logId, result, frozen) {
+  if (result?.status !== 'ok' || result.landed || result.aborted || result.rolledBack || result.partial ||
+      result.ledgerPlan?.changed || !/时间不许倒退/.test(result.landReason || result.ledgerPlan?.refused || '') ||
+      !frozen?.ok || frozen.turnPlan?.turnAdvanceTier !== 'sameEventNoProgress' ||
+      frozen.turnPlan.route === 'prebuilt' || frozen.turnPlan.canonJobs?.length ||
+      frozen.turnPlan.deferredRefs?.length || frozen.storyAnalysis?.worldEvents?.length ||
+      result.prebuiltRepair || result.worldForMisc || result.progressFailure ||
+      ['prose','debts','backstoryDebts','worldDebts','unowned','unconfirmedEvents','failedBatches'].some(k=>result[k]?.length)) return null;
+  const floor = frReplayLatestLog(archive);
+  if (floor?.id !== logId || !floor.canonPending || floor.canonTurnCommit ||
+      floor.canonSettlementBase?.partial || Object.keys(floor.canonActorCommits || {}).length) return null;
+  const state = archive.data.state, ledger = state?.canonLedger;
+  const prior = archive.data.logs.slice(0,archive.data.logs.indexOf(floor))
+    .findLast(row=>row.type==='ai' && !row.isGhost && !row.isSnapshot && !row.isDeepSummary);
+  const old = prior?.canonTurnCommit;
+  if (!ledger?.worldTime || !old?.stateText || old.worldTime !== ledger.worldTime ||
+      state.currentState?.canonLedger?.worldTime !== ledger.worldTime ||
+      result.range?.start !== frozen.range?.start || result.range?.end !== frozen.range?.end) return null;
+  let before;
+  try { before = JSON.parse(old.stateText); } catch (_) { return null; }
+  const point = value=>wtParseTimelinePointStrict(ceParseAuthoritativeTimeLocation(value).timeText);
+  const then = point(ceWorldTimeLocationRow(before)?.['0']), now = point(ceWorldTimeLocationRow(state.currentState)?.['0']);
+  const water = point(ledger.worldTime), start = point(frozen.range?.start), end = point(frozen.range?.end);
+  if (![then,now,water,start,end].every(t=>t?.hasMinute) ||
+      then.minuteIndex > now.minuteIndex || now.minuteIndex !== end.minuteIndex ||
+      start.minuteIndex !== water.minuteIndex || now.minuteIndex >= water.minuteIndex) return null;
+  const plan = ceBridgeCore().ledger.planLedgerCommit({
+    ledger, confirmedTime:ledger.worldTime, succeeded:true,
+    turn:{status:'ok',hooks:result.hooks}
+  });
+  return plan.changed ? plan : null;
+}
+
+async function frCanonCommitCoveredClock(context,selection,archive) {
+  const logId = context.logId, boundary = await frCaptureCanonBoundary(logId);
+  const frozen = await frCanonBoundaryLoad(context.archiveName,logId,'canon');
+  const plan = frCanonCoveredClockPlan(archive,logId,context.coveredClock,frozen);
+  if (!plan || !frCanonSameArchive(archive,boundary.archive)) throw new Error('本轮时间或存档已变化，未写入补演账本。');
+  boundary.coveredClock=true;
+  const applied = await ceApplyCanonProseToEvolution({
+    boundary, ledger:plan.next, prose:[], needsCommit:true, signal:selection.signal,
+    config:await loadConcurrentEvolutionConfig(), preset:await getActiveConcurrentEvolutionPreset({resolveRoute:false})
+  });
+  if (!applied?.committed) throw new Error(applied?.reason || '本轮补演账本未提交');
+  return {status:'ok',landed:true,boundaryOnly:true,turnAdvanceTier:'sameEventNoProgress',commit:applied};
+}
+
+async function frCanonRestoreCheckedEmptyTurn(archiveName, logId, boundary) {
+  if (typeof frCanonTurnArtifactsLoad !== 'function') return false;
+  const artifact = await frCanonTurnArtifactsLoad(archiveName, logId, 'canon');
+  const result = artifact?.executionResult, ledger = result?.ledgerPlan?.next;
+  if (artifact?.archiveName !== archiveName || artifact.logId !== String(logId) ||
+      result?.status !== 'ok' || result.landed !== true || result.ledgerPlan?.landed !== true ||
+      !Array.isArray(result.prose) || result.prose.length || result.worldForMisc ||
+      !ledger?.worldTime || ledger.worldTime !== boundary.range?.end) return false;
+  let stamp;
+  try { stamp = JSON.parse(boundary.resolvedInputStamp || boundary.inputStamp); } catch (_) { return false; }
+  if (stamp?.save !== archiveName || stamp.log !== String(logId) || !stamp.story) return false;
+  const parseTime = ceBridgeCore()?.interval?.parseTimePoint;
+  const targetTime = parseTime?.(ledger.worldTime);
+  if (targetTime == null) return false;
+
+  const restored = await db.transaction('rw', db.archives, async () => {
+    const fresh = await db.archives.get(archiveName);
+    const floor = frReplayLatestLog(fresh), state = fresh?.data?.state;
+    if (currentArchiveName !== archiveName || floor?.id !== logId) return false;
+    if (floor.canonTurnCommit) return true;
+    if (floor.canonPending?.status !== 'running' || !state?.currentState ||
+        Object.keys(floor.canonActorCommits || {}).length ||
+        (frCanonMainStoryText(floor.content) !== stamp.story &&
+          frCanonMainStoryText(frCanonPrebuiltFloorHtml(floor.content)) !== stamp.story)) return false;
+
+    let snapshot;
+    try { snapshot = floor.stateSnapshot ? JSON.parse(floor.stateSnapshot) : null; } catch (_) { return false; }
+    const floorState = snapshot?.currentState || snapshot || structuredClone(state.currentState);
+    if (typeof floorState !== 'object' || Array.isArray(floorState)) return false;
+    if ([state.canonLedger, state.currentState.canonLedger, floorState.canonLedger].some(previous => {
+      const time = previous?.worldTime && parseTime(previous.worldTime);
+      return time > targetTime || time === targetTime && JSON.stringify(previous) !== JSON.stringify(ledger);
+    })) return false;
+
+    // 只恢复已提交的空轮账本和同楼层回执，不重新应用人物、物品或世界指令。
+    state.canonLedger = ledger;
+    state.currentState.canonLedger = ledger;
+    floorState.canonLedger = ledger;
+    floor.stateSnapshot = JSON.stringify(snapshot?.currentState ? snapshot : floorState);
+    floor.canonTurnCommit = {id:logId+'|'+ledger.worldTime,worldTime:ledger.worldTime,stateText:JSON.stringify(floorState)};
+    floor.canonStoryTurn = 'no_progress';
+    delete floor.canonPending;
+    await db.archives.put(fresh);
+    return true;
+  });
+  if (restored && currentArchiveName === archiveName) {
+    const archive = await db.archives.get(archiveName);
+    const saved = frReplayLatestLog(archive);
+    if (currentArchiveName === archiveName && saved?.id === logId && saved.canonTurnCommit && currentState) {
+      currentState.canonLedger = structuredClone(archive.data.state.currentState.canonLedger);
+      window._ceCanonLedgerSnapshot = currentState.canonLedger;
+      if (typeof frReplayStampBump === 'function') frReplayStampBump();
+    }
+  }
+  return restored;
+}
+
 async function frCanonTurnNeedsContinuation(log, archiveName) {
   if (!log?.canonPending || log.canonTurnCommit) return false;
   const boundary = typeof frCanonBoundaryLoad === 'function' && await frCanonBoundaryLoad(archiveName, log.id, 'canon');
   const tier = boundary?.turnPlan?.turnAdvanceTier || boundary?.storyAnalysis?.turnAdvanceTier;
-  const outsideWithoutWork = boundary?.ok === true && tier === 'outsideRange'
+  const withoutWork = boundary?.ok === true
     && !boundary.turnPlan?.canonJobs?.length && !boundary.turnPlan?.deferredRefs?.length
     && !boundary.storyAnalysis?.worldEvents?.length;
-  return !outsideWithoutWork;
+  if (withoutWork && tier === 'outsideRange') return false;
+  if (withoutWork && tier === 'sameEventNoProgress' && log.canonPending.status === 'running' &&
+      (typeof frReplaySessionOf !== 'function' || !frReplaySessionOf('canon')) && await frCanonRestoreCheckedEmptyTurn(archiveName, log.id, boundary)) return false;
+  return true;
 }
 
 async function frCanonRequireCompletedTurn(){
@@ -477,8 +601,8 @@ async function frRunCanonAfterHostTurn(options) {
     }
     // 失败必须让玩家看见原因：此前只把状态标成 error 就返回，界面既不出正文也没有任何提示。
     if(result && !result.landed && !result.duplicate){
-      if(!['nothing_to_do','empty','skipped'].includes(result.status))await frCanonSetTurnPending(input.logId,'error',result.reason||result.landReason||'本轮有未完成事项，请继续本轮补演');
-      var failReason=String(result.reason || result.landReason || '').trim();
+      if(!['nothing_to_do','empty','skipped'].includes(result.status))await frCanonSetTurnPending(input.logId,'error',result.landReason||result.reason||'本轮有未完成事项，请继续本轮补演');
+      var failReason=String(result.landReason || result.reason || '').trim();
       var silentStatus=result.status==='nothing_to_do' || result.status==='empty' || result.status==='skipped';
       /* 2026-11-03 随【临时诊断】一起删掉的两行 console.warn（status 明细 + result 完整 JSON）。
        * 失败原因下面走 ceBridgePushCanonDiag / showDanmaku / frCanonTraceEvent 三条正常通道，
@@ -500,7 +624,7 @@ async function frRunCanonAfterHostTurn(options) {
     try{console.warn('[补演·结局] status='+String(result&&result.status)
       +' landed='+String(!!(result&&result.landed))
       +' duplicate='+String(!!(result&&result.duplicate))
-      +' reason='+String((result&&(result.reason||result.landReason))||'(空)')
+      +' reason='+String((result&&(result.landReason||result.reason))||'(空)')
       +' isNull='+String(result===null)+' isUndef='+String(result===undefined));}catch(_){}
     timingStatus=result&& result.landed?'saved':result&&(result.status==='nothing_to_do'||result.status==='empty'||result.duplicate)?'skipped':'error';
     if(traceRun)await frCanonTraceFinish(traceRun,lifecycle.signal.reason?.code==='FR_REPLAY_FAILURE'||lifecycle.signal.reason?.name==='TimeoutError'?'error':lifecycle.signal.aborted?'cancelled':result&& result.landed?'saved':result&&(result.status==='nothing_to_do'||result.status==='empty'||result.duplicate)?'skipped':'error',result);
@@ -597,14 +721,44 @@ function frResolveUserName() {
 // 暴露给调试与独立前端自检用（不影响卡内原有调用）
 try { window.frResolveUserName = frResolveUserName; } catch (_) {}
 function frInCanonCommit() { return !!frCanonCommitScope || !!(typeof frReplaySession==='object'&& frReplaySession&& frReplaySession.strictApply); }
-function frFormatCanonSupplement(input) {
+function frFormatCanonSupplement(input, label='原著补演 · 人物视角与世界见闻') {
   var src = input || {};
   var sections = (src.blocks || []).map(function(block) {
     var body = String(block.body || '').replace(/^@@[^\n]*(?:\n|$)/gm,'').trim();
     return body ? '<h5>'+ceBridgeEsc(block.name || '人物视角')+'</h5><div style="white-space:pre-wrap">'+ceBridgeEsc(body).replace(/^###\s+\[([^\]\r\n]+)\]\s*$/gm,"\u003ch6 class=\"fr-canon-diary-date\">\u00241\u003c/h6>")+'</div>' : '';
   }).filter(Boolean);
   if (src.worldForMisc) sections.push('<h5>世界见闻</h5><div style="white-space:pre-wrap">'+ceBridgeEsc(src.worldForMisc)+'</div>');
-  return sections.length ? '<!--FR_CANON_START--><details data-fr-canon="true"><summary>原著补演 · 人物视角与世界见闻</summary>'+sections.join('\n')+'</details><!--FR_CANON_END-->' : '';
+  return sections.length ? '<!--FR_CANON_START--><details data-fr-canon="true"><summary>'+ceBridgeEsc(label)+'</summary>'+sections.join('\n')+'</details><!--FR_CANON_END-->' : '';
+}
+function frCanonPrebuiltFloorHtml(content) {
+  const template=document.createElement('div');
+  template.innerHTML=ceStripGeneratedImageBlocksFromHtml(ceStripImagePromptBlocksFromHtml(content));
+  return template.innerHTML;
+}
+function frCanonSamePrebuiltFloorContent(expected,actual) {
+  return expected===actual || (typeof expected==='string'&&typeof actual==='string'&&
+    (expected.includes('data-ce-generated-image')||actual.includes('data-ce-generated-image'))&&
+    frCanonPrebuiltFloorHtml(expected)===frCanonPrebuiltFloorHtml(actual));
+}
+function frReadPrebuiltFloorContent(log) {
+  const saved=log?.canonPrebuiltContent;
+  if(!saved||log.canonTurnCommit)return null;
+  return saved.storyStamp===ceBridgeCore()['canonical-json'].hashCanonicalJson(frCanonPrebuiltFloorHtml(log.content))?saved:null;
+}
+function frRenderPrebuiltFloorContent(element,log) {
+  let section=element.querySelector(':scope > [data-fr-prebuilt-content]');
+  const saved=frReadPrebuiltFloorContent(log);
+  if(!saved){section?.remove();return;}
+  if(!section){
+    section=document.createElement('div');
+    section.dataset.frPrebuiltContent='';
+    element.append(section);
+  }
+  const rendered=frFormatCanonSupplement(saved,'预制内容 · 正文已保存');
+  if(section._frPrebuiltHtml!==rendered){
+    section.innerHTML=rendered;
+    section._frPrebuiltHtml=rendered;
+  }
 }
 function frAssertCanonInput(input) {
   var signal = input && input.signal;
@@ -1320,7 +1474,7 @@ async function frExecuteCanonCharacterBatch(input) {
         var retryPrompt=previous&&previous.text?prompt+'\n'+previous.text:prompt;
         if(dsWire)retryPrompt=frEvolutionWirePrompt(retryPrompt,input.preset,withCompletion);
         response=await caller(api.apiUrl,api.apiKey,api.apiModel,[{role:'user',content:retryPrompt}],controller.signal,
-          {route:api,hasNextRoute,purpose:dsWire?'json':undefined,max_tokens:Math.max(256,Math.min(262144,Number(own.maxOutputTokens)||65536))});
+          {route:api,hasNextRoute,lane:input.prebuilt?'prebuilt':'canon',purpose:dsWire?'json':undefined,max_tokens:Math.max(256,Math.min(262144,Number(own.maxOutputTokens)||65536))});
         if(typeof ceThrowIfApiFailureText==='function')ceThrowIfApiFailureText(response,'补演人物批量转换');
         var wire=dsWire?frEvolutionWireReply(response,input.preset,withCompletion):null;
         if(wire?.error)return {ok:false,reason:wire.error};
@@ -1421,13 +1575,15 @@ async function frAwaitCanonPrebuiltSettlement(input) {
   var boundary=await frCaptureCanonBoundary(input.logId);
   frAssertCanonInput({...input,boundary});
   if(boundary.archiveName!==input.archiveName)throw new Error('补演期间已切换存档，丢弃旧结果');
-  if(input.floorContent!==undefined&&boundary.floorContent!==input.floorContent)throw new Error('补演期间正文已变化，拒绝覆盖新状态');
+  if(input.floorContent!==undefined&&boundary.floorContent!==input.floorContent&&
+      !frCanonSamePrebuiltFloorContent(input.floorContent,boundary.floorContent))throw new Error('补演期间正文已变化，拒绝覆盖新状态');
   if(input.awaitOrdinaryWrite&&!Object.values(boundary.actorCommits||{}).some(row=>row.prebuiltActor)){
     await frEnsureCanonSettlementBase(input.logId,input.storyText,false,{refresh:true,archiveName:input.archiveName,
-      floorContent:input.floorContent,signal:input.signal});
+      floorContent:input.floorContent,signal:input.signal,matchFloorContent:(expected,actual)=>frCanonSamePrebuiltFloorContent(expected,actual)});
     boundary=await frCaptureCanonBoundary(input.logId);
     frAssertCanonInput({...input,boundary});
-    if(input.floorContent!==undefined&&boundary.floorContent!==input.floorContent)throw new Error('补演期间正文已变化，拒绝覆盖新状态');
+    if(input.floorContent!==undefined&&boundary.floorContent!==input.floorContent&&
+        !frCanonSamePrebuiltFloorContent(input.floorContent,boundary.floorContent))throw new Error('补演期间正文已变化，拒绝覆盖新状态');
   }
   return boundary.settlementBase || input.ordinarySettlement || null;
 }
@@ -1442,13 +1598,23 @@ function frCanonPrebuiltTerminalCharacterDelta(id, terminalFields, oldRemarks) {
   return [...Array.from(moved,subId=>({command:'deItem',id,subId})),{command:'add',id,data:terminalFields}];
 }
 
+// Ordinary variable commands preserve the archive's identity. Only the resolved native
+// preset can bind a legacy on-scene row before applying its terminal fields in the transaction.
+function frBindPrebuiltActorIdentities(state, targets) {
+  for (const target of targets) {
+    if (!target.prebuiltIdentityBinding) continue;
+    const row = state['0'][target.id];
+    const notes = parseRemarksString(row['9'] || '');
+    notes.canonActorId = target.prebuiltIdentityBinding;
+    row['9'] = serializeRemarksObject(notes);
+  }
+}
+
 function frCanonSourceRow(data) {
   var row=structuredClone(data);
-  if(typeof row['9']==='string'){
-    row['9']=parseRemarksString(row['9']);
-    for(var key of ['inventory','equipment','skills','traits','gongfa','cultivationArts']){
-      if(typeof row['9'][key]==='string')row['9'][key]=JSON.parse(row['9'][key]);
-    }
+  if(typeof row['9']==='string')row['9']=parseRemarksString(row['9']);
+  for(const key of ['inventory','equipment','skills','traits','gongfa','cultivationArts','spiritStoneGrades']){
+    if(typeof row['9']?.[key]==='string')row['9'][key]=JSON.parse(row['9'][key]);
   }
   if(typeof row['11']==='string')row['11']=JSON.parse(row['11']);
   for(var key of ['年龄','寿元'])if(typeof row['9']?.[key]==='string'&&/^\d+$/.test(row['9'][key]))
@@ -1734,7 +1900,8 @@ function frCreatePrebuiltLanding(input) {
     floorContent??=input.floorContent;
     const boundary=await frCaptureCanonBoundary(input.logId);
     frAssertCanonInput({...input,boundary});
-    if(boundary.archiveName!==input.archiveName||floorContent!==undefined&&boundary.floorContent!==floorContent)
+    if(boundary.archiveName!==input.archiveName||floorContent!==undefined&&
+        !frCanonSamePrebuiltFloorContent(floorContent,boundary.floorContent))
       throw new Error('预制回执与当前存档楼层不一致');
     floorContent=boundary.floorContent;
     return boundary;
@@ -1742,18 +1909,31 @@ function frCreatePrebuiltLanding(input) {
   async function updateLog(change){
     await input.awaitFloor?.();
     const boundary=await capture();
-    await db.transaction('rw',db.archives,async()=>{
+    return db.transaction('rw',db.archives,async()=>{
       frAssertCanonInput({...input,boundary});
       const archive=await db.archives.get(boundary.archiveName);
       const log=archive?.data?.logs?.find(row=>row.id===boundary.logId);
-      if(!log||log.content!==boundary.floorContent||log.canonTurnCommit)throw new Error('预制回执的楼层已变化或已结算');
-      if(change(log)===false)return;
+      if(!log||!frCanonSamePrebuiltFloorContent(boundary.floorContent,log.content)||log.canonTurnCommit)
+        throw new Error('预制回执的楼层已变化或已结算');
+      if(change(log)===false)return log;
       await db.archives.put(archive);
       frAssertCanonInput({...input,boundary});
+      return log;
     });
   }
   const waitOrdinary=()=>ordinary ||= Promise.resolve().then(()=>input.awaitSettlement?.());
   return {
+    saveDirectContent:content=>enqueue(async()=>{
+      const log=await updateLog(floor=>{
+        const storyStamp=ceBridgeCore()['canonical-json'].hashCanonicalJson(frCanonPrebuiltFloorHtml(floor.content));
+        const saved={...content,storyStamp};
+        if(JSON.stringify(floor.canonPrebuiltContent)===JSON.stringify(saved))return false;
+        floor.canonPrebuiltContent=saved;
+      });
+      if(typeof document==='undefined'||currentArchiveName!==input.archiveName)return;
+      const element=document.querySelector('.log-entry[data-log-id="'+CSS.escape(String(input.logId))+'"]');
+      if(element)frRenderPrebuiltFloorContent(element,log);
+    }),
     load:async(deferredEventIds=[])=>{
       if(input.awaitFloor){
         frAssertCanonInput({...input,boundary:{archiveName:input.archiveName}});
@@ -1780,7 +1960,8 @@ function frCreatePrebuiltLanding(input) {
     actors:async payload=>{
       await enqueue(()=>updateLog(log=>{
         const prose=(log.canonPrebuiltProse ||= Object.create(null));
-        const added=payload.actors.filter(actor=>actor.body&&!Object.hasOwn(prose,actor.name));
+        const added=payload.actors.filter(actor=>actor.body&&!Object.hasOwn(prose,actor.name)&&
+          !log.canonPrebuiltContent?.blocks?.some(block=>block.name===actor.name&&block.body===actor.body));
         for(const {name,body,status,eventIds} of added)
           prose[name]={status:'saved',receiptId:log.id+'|prebuilt-prose|'+name,block:{name,body,status,eventIds}};
         return added.length>0;
@@ -1822,6 +2003,16 @@ async function frCanonPrebuiltActorSignature(actor,sourceSteps) {
   return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
 
+function frCanonSavedPrebuiltActorMatches(saved, current) {
+  const same = ceBridgeCore()['canon-prebuilt'].samePrebuiltActorBaseline;
+  if (same(saved, current)) return true;
+  if (typeof saved?.['4'] !== 'string' || typeof current?.['4'] !== 'string') return false;
+  // Other actors' writes can canonicalize a row's status spelling. Keep all other fields
+  // and dated status entries in the comparison, regardless of when the receipt is reopened.
+  return same({ ...saved, 4: frNormalizeStatusText(saved['4'], '') },
+    { ...current, 4: frNormalizeStatusText(current['4'], '') });
+}
+
 async function frPrepareCanonPrebuiltProposal(payload, input) {
   const stock=ceBridgeCore()['inventory-stock'];
   const reject=reason=>{input.onProposalRejected?.(reason);return null;};
@@ -1833,12 +2024,15 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
   var boundary = await frCaptureCanonBoundary(input.logId);
   frAssertCanonInput({ ...input, boundary });
   if (boundary.archiveName !== input.archiveName) throw new Error('补演期间已切换存档，丢弃旧结果');
-  if (input.floorContent !== undefined && boundary.floorContent !== input.floorContent) throw new Error('补演期间正文已变化，拒绝覆盖新状态');
+  if (input.floorContent !== undefined && boundary.floorContent !== input.floorContent &&
+      !frCanonSamePrebuiltFloorContent(input.floorContent,boundary.floorContent)) throw new Error('补演期间正文已变化，拒绝覆盖新状态');
   if (input.awaitOrdinaryWrite) {
-    await frEnsureCanonSettlementBase(input.logId,input.storyText,false,{ refresh:true, archiveName:input.archiveName, floorContent:input.floorContent, signal:input.signal });
+    await frEnsureCanonSettlementBase(input.logId,input.storyText,false,{ refresh:true, archiveName:input.archiveName, floorContent:input.floorContent,
+      signal:input.signal, matchFloorContent:(expected,actual)=>frCanonSamePrebuiltFloorContent(expected,actual) });
     boundary = await frCaptureCanonBoundary(input.logId);
     frAssertCanonInput({ ...input, boundary:{ archiveName:input.archiveName } });
-    if (input.floorContent !== undefined && boundary.floorContent !== input.floorContent) throw new Error('补演期间正文已变化，拒绝覆盖新状态');
+    if (input.floorContent !== undefined && boundary.floorContent !== input.floorContent &&
+        !frCanonSamePrebuiltFloorContent(input.floorContent,boundary.floorContent)) throw new Error('补演期间正文已变化，拒绝覆盖新状态');
   }
   const commits=Object.values(boundary.actorCommits);
   if (!boundary.settlementBase) return reject('本楼层缺少普通结算快照');
@@ -1888,7 +2082,7 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
     if(saved){
       const oldSignature=()=>frCanonPrebuiltActorSignature(actor,ownSteps.map(({legacy,legacyOperations,productBefore,productAfter,...step})=>step));
       if((saved.prebuiltActor!==prebuiltActorInputs[actor.name]&&saved.prebuiltActor!==await oldSignature())||
-        !core.samePrebuiltActorBaseline(saved.prebuiltAfterRow,frCanonStoredActorRow(archive,saved.actorId)))
+        !frCanonSavedPrebuiltActorMatches(saved.prebuiltAfterRow,frCanonStoredActorRow(archive,saved.actorId)))
         throw new Error('已保存人物与本轮成品不一致：'+actor.name);
       prebuiltSavedActors[actor.name]=saved;
       continue;
@@ -1961,8 +2155,13 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
         }else{
           const fields=(step.before?details.eventFieldChanges(frCanonSourceRow(step.before),frCanonSourceRow(step.columns)):step.details.fields)
             .filter(details.isPrebuiltEventField);
-          working=details.applyEventFieldChanges(working,fields,{prebuilt:true});
+          working=details.applyEventFieldChanges(working,fields,{prebuilt:true,operations:step.details.operations});
           if(!working)throw new Error('成品来源与实际档案不一致，须补证：'+actor.name+' · '+step.details.nodeId);
+          if(step.columns){
+            working=details.applyPrebuiltSnapshotColumns(working,step.columns,{
+              preservePosition:actor.allowMissingLocation||target.sceneType==='onscene'&&!actor.liveScene,
+            });
+          }
         }
         const inventory=working['9']?.inventory;
         const compressed=stock.applyInventoryCompressionTemplate(inventory,step.columns?.['9']?.inventory);
@@ -1994,7 +2193,7 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
         if(expanded!==previousInventory)working={...working,9:{...working['9'],inventory:expanded}};
         var planned=step.before?details.eventFieldChanges(frCanonSourceRow(step.before),frCanonSourceRow(step.columns)):step.details.fields;
         var fields=planned.filter(details.isPrebuiltEventField);
-        var changed=details.applyEventFieldChanges(working,fields,{prebuilt:true});
+        var changed=details.applyEventFieldChanges(working,fields,{prebuilt:true,operations:step.details.operations});
         if(!changed)throw new Error('成品来源与实际档案不一致，须补证：'+actor.name+' · '+step.details.nodeId);
         const inventory=changed['9']?.inventory;
         const compressed=stock.applyInventoryCompressionTemplate(inventory,step.columns?.['9']?.inventory);
@@ -2027,6 +2226,9 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
       }
       var terminal = core.compilePrebuiltTerminalActor({...target,data},actor,oldRemarks,{beforeRemarks,preserveColumns:target.sceneType==='onscene'&&!actor.liveScene?['16']:[]});
       if (!terminal) return reject(actor.name+'的预制终态无法与当前档案合并');
+      if (target.sceneType === 'onscene' && !oldRemarks.canonActorId && actor.canonActorId &&
+          terminal.remarks.canonActorId === actor.canonActorId)
+        target.prebuiltIdentityBinding = actor.canonActorId;
       var terminalFields = {...terminal.fields,9:serializeRemarksObject(terminal.remarks)};
       if(target.sceneType==='onscene')characterDelta.push(...frCanonPrebuiltTerminalCharacterDelta(id,terminalFields,oldRemarks));
       else terminalRows.push({id,data:{...data,...terminalFields}});
@@ -2049,11 +2251,17 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
     }
     var operations = core.compilePrebuiltActorDelta({...target,data}, actor.variables.filter(op => op.kind !== 'item'), {requireBaseline:actor.requireBaseline});
     if (!operations) return reject(actor.name+'的预制变量增减与当前档案不一致');
-    if (typeof actor.statusSnapshot === 'string' && actor.statusSnapshot !== data['4'])
-      operations.push({command:'add',data:{0:id,4:actor.statusSnapshot}});
+    if (typeof actor.statusSnapshot === 'string') {
+      const status = frNormalizeStatusText(actor.statusSnapshot);
+      if (status !== frNormalizeStatusText(data['4']))
+        operations.push({command:'add',id,data:{0:id,4:status}});
+    }
     var fields = {}, attributes = {};
     for (var op of operations) {
-      if (op.command === 'add') for (var field of Object.keys(op.data)) { if (field !== '0') fields[field] = op.data[field]; }
+      if (op.command === 'add') {
+        op.id = id;
+        for (var field of Object.keys(op.data)) if (field !== '0') fields[field] = op.data[field];
+      }
       else attributes[op.attribute] = op.value.current;
     }
     readback[id] = { fields, attributes, remainingItems };
@@ -2063,17 +2271,19 @@ async function frPrepareCanonPrebuiltProposal(payload, input) {
   var miscDelta = [];
   var worldRows = Array.isArray(currentState['5']) ? currentState['5'].filter(row=>!worldWithdrawals.has(row.id)) : [];
   if (payload.world.length && (!Array.isArray(currentState['5']) && currentState['5'] != null ||
-      (boundary.settlementBase.records || []).some(row => row.kind === 'misc'))) return null;
+      (boundary.settlementBase.records || []).some(row => row.kind === 'misc'))) return reject('公共世界状态无法与本轮普通结算合并');
   for (var [index, event] of payload.world.entries()) {
-    if (!event.at) return null;
+    if (!event.at) return reject('公共事件缺少时点：'+event.title);
     var title = event.title, description = String(event.prose || '').trim();
     var eventId = 'prebuilt:' + event.nodeId + ':' + (event.sourceIndex??index);
     var knownConflict = ceBridgeCore()['world-events'].caixiaConflictLink(event);
     var action = knownConflict?.action || event.action || 'add';
     var previousId = knownConflict?.previousId ?? event.previousId;
     if (!['add','update','resolve'].includes(action) || (action !== 'add' && !knownConflict &&
-        (!previousId || !worldRows.concat(miscDelta.map(op=>op.eventData)).some(row=>row?.prebuiltChangeId===previousId||row?.id===previousId)))) return null;
-    if (worldRows.some(row => row?.id === eventId || (event.changeId && row?.prebuiltChangeId===event.changeId) || String(row?.['2'] || '').trim() === description)) return null;
+        (!previousId || !worldRows.concat(miscDelta.map(op=>op.eventData)).some(row=>row?.prebuiltChangeId===previousId||row?.id===previousId))))
+      return reject('公共事件缺少可更新的来源：'+title+' · '+(previousId||'未标明前置事件'));
+    if (worldRows.some(row => row?.id === eventId || (event.changeId && row?.prebuiltChangeId===event.changeId) || String(row?.['2'] || '').trim() === description))
+      return reject('公共事件已有保存记录：'+title);
     miscDelta.push({ command: 'addWorldEvent', eventData: { 0: event.at, 1: event.scope, 2: title + '｜' + description, id: eventId,
       ...ceBridgeCore()['world-events']?.worldLifecycleFields(event),
       ...(event.sourceId?{canonEventSourceId:event.sourceId}:{}),
@@ -2701,11 +2911,36 @@ function frCanonArchiveJsonParts(archive) {
 
 function frCanonSameArchive(left, right) {
   if (left === right) return true;
+  // Compare one floor at a time, including the undo history, without changing
+  // object key order, deletion checks or the serialized archive.
+  if (Array.isArray(left?.data?.logs) && Array.isArray(right?.data?.logs)) {
+    const { logs: a } = left.data, { logs: b } = right.data;
+    if (a.length !== b.length) return false;
+    const header = x => ({ ...x, data: { ...x.data, logs: null } });
+    if (!frCanonSameArchive(header(left), header(right))) return false;
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i], y = b[i];
+      if (Array.isArray(x?.snapshotOfLogs) && Array.isArray(y?.snapshotOfLogs)) {
+        if (!frCanonSameArchive({ data: { logs: x.snapshotOfLogs } }, { data: { logs: y.snapshotOfLogs } })) return false;
+        if (!frCanonSameArchive({ ...x, snapshotOfLogs: null }, { ...y, snapshotOfLogs: null })) return false;
+      } else if (!frCanonSameArchive([x], [y])) return false;
+    }
+    return true;
+  }
   const a = frCanonArchiveJsonParts(left);
   const b = frCanonArchiveJsonParts(right);
   return a.json === b.json && a.largeValues.length === b.largeValues.length &&
     a.largeValues.every((entry, index) =>
       entry.position === b.largeValues[index].position && entry.value === b.largeValues[index].value);
+}
+
+function frCanonSamePrebuiltArchive(fresh,before,logId) {
+  const previous=before?.data?.logs?.find(log=>log.id===logId);
+  const current=fresh?.data?.logs?.find(log=>log.id===logId);
+  if(!current||!previous||current.content===previous.content||
+      !frCanonSamePrebuiltFloorContent(previous.content,current.content))return false;
+  const logs=fresh.data.logs.map(log=>log===current?{...log,content:previous.content}:log);
+  return frCanonSameArchive({...fresh,data:{...fresh.data,logs}},before);
 }
 
 async function frCaptureCanonBoundary(logId) {
@@ -2746,11 +2981,50 @@ async function frPrepareCanonLedgerReview(plan,boundary,options){
 
 async function frReplaySavedCanonLedger(context,selection,archive){
   const name=context.archiveName,logId=String(context.logId),signal=selection.signal;
+  const run=frCanonTraceHistory.findLast(row=>row.archiveName===name&&String(row.logId)===logId&&row.phase==='正文后补演');
+  async function syncSaved(saved,next,closed){
+    try{
+      const baseKey='FR_REPLAY_BASE_V1:'+name+':canon',base=await dbGet(baseKey),memory=frTakeCanonMemory();
+      if(String(base?.logId)===logId){
+        const afterStamp=await frReplayStamp(saved,memory);
+        await dbSet(baseKey,{...base,afterArchive:saved,afterMemory:memory,afterStamp,ledgerReplayError:''});
+        const ceKey='FR_REPLAY_BASE_V1:'+name+':ce',ce=await dbGet(ceKey);
+        if(String(ce?.logId)===logId&&ce.afterStamp===base.afterStamp)await dbSet(ceKey,{...ce,afterStamp});
+      }
+      const settled=closed?{status:'ok',landed:true,reason:'本轮未超过已核对的时间，无需重复补演',landReason:'',
+        ledgerPlan:{next,changed:true,landed:true,refused:''}}:null;
+      if(settled && typeof frCanonTurnArtifactsLoad==='function'){
+        const row=await frCanonTurnArtifactsLoad(name,logId,'canon');
+        if(row?.executionResult && row.archiveName===name && String(row.logId)===logId){
+          await dbSet(frCanonTurnArtifactsKey(name,logId,'canon'),{...row,executionResult:{...row.executionResult,...settled}});
+        }
+      }
+      if(run){
+        if(closed)run.status='saved';
+        for(const key of ['result','executionResult'])if(run[key])run[key]={...run[key],ledgerPlan:{...run[key].ledgerPlan,next},ledgerReplayError:'',...settled};
+        const display=frCanonCurrentDisplays.get(name);
+        if(run._currentDisplayRestored&&display?.runs?.[run.phase]?.id===run.id){
+          display.runs[run.phase].result=run.result;
+          if(closed)display.runs[run.phase].status=run.status;
+          await frCanonCurrentDisplayQueue(display,()=>dbSet(display.key,{logId,runs:display.runs}));
+        }else await frCanonCurrentDisplaySave(run,true);
+        frCanonTraceRenderSoon();
+      }
+    }catch(error){console.warn('[原著补演] 账本已保存，展示同步失败：',error);}
+  }
+  if(context.coveredClock){
+    const result=await frCanonCommitCoveredClock(context,selection,archive);
+    if(currentArchiveName===name){
+      const saved=await db.archives.get(name);
+      if(frReplayLatestLog(saved)?.canonTurnCommit?.id===result.commit.receiptId)
+        await syncSaved(saved,result.commit.ledger,true);
+    }
+    return result;
+  }
   const floor=frReplayLatestLog(archive),state=archive?.data?.state,ledger=state?.canonLedger;
   if(String(floor?.id)!==logId||!floor?.canonTurnCommit||!ledger||floor.canonTurnCommit.worldTime!==ledger.worldTime)
     throw new Error('本层还没有完整落地的账本。请先继续未完成的补演或预制成品落地。');
   const stamp=JSON.stringify(ledger),floorContent=floor.content,receiptId=floor.canonTurnCommit.id;
-  const run=frCanonTraceHistory.findLast(row=>row.archiveName===name&&String(row.logId)===logId&&row.phase==='正文后补演');
   const previous=context.beforeArchive?.data?.state;
   let before=previous?.canonLedger||previous?.currentState?.canonLedger;
   if(!before||JSON.stringify(before)===stamp){
@@ -2770,37 +3044,22 @@ async function frReplaySavedCanonLedger(context,selection,archive){
       if(currentArchiveName!==name||String(row?.id)!==logId||row.content!==floorContent||row.canonTurnCommit?.id!==receiptId||JSON.stringify(actual?.canonLedger)!==stamp||JSON.stringify(currentState?.canonLedger)!==stamp)
         throw new Error('正文楼层或账本已变化，本次账本整理未写入。');
       const snapshot=JSON.parse(row.stateSnapshot),receiptState=JSON.parse(row.canonTurnCommit.stateText);
-      if(JSON.stringify(snapshot.canonLedger)!==stamp||JSON.stringify(receiptState.canonLedger)!==stamp||JSON.stringify(actual.currentState?.canonLedger)!==stamp)
+      const snapshotState=snapshot?.currentState||snapshot;
+      if(JSON.stringify(snapshotState?.canonLedger)!==stamp||JSON.stringify(receiptState.canonLedger)!==stamp||JSON.stringify(actual.currentState?.canonLedger)!==stamp)
         throw new Error('账本副本未对齐，本次账本整理未写入。');
-      actual.canonLedger=next;actual.currentState.canonLedger=next;snapshot.canonLedger=next;receiptState.canonLedger=next;
+      actual.canonLedger=next;actual.currentState.canonLedger=next;snapshotState.canonLedger=next;receiptState.canonLedger=next;
       row.stateSnapshot=JSON.stringify(snapshot);row.canonTurnCommit={...row.canonTurnCommit,stateText:JSON.stringify(receiptState)};
       await db.archives.put(latest);
       const readback=await db.archives.get(name),confirmed=frReplayLatestLog(readback),expected=JSON.stringify(next);
       signal?.throwIfAborted();
-      if(currentArchiveName!==name||JSON.stringify(readback?.data?.state?.canonLedger)!==expected||JSON.stringify(JSON.parse(confirmed.stateSnapshot).canonLedger)!==expected)throw new Error('账本回读不一致');
+      const confirmedSnapshot=JSON.parse(confirmed.stateSnapshot);
+      if(currentArchiveName!==name||JSON.stringify(readback?.data?.state?.canonLedger)!==expected||JSON.stringify((confirmedSnapshot?.currentState||confirmedSnapshot)?.canonLedger)!==expected)throw new Error('账本回读不一致');
       saved=readback;
     });
     if(currentArchiveName===name&&JSON.stringify(currentState?.canonLedger)===stamp){
       currentState.canonLedger=structuredClone(next);window._ceCanonLedgerSnapshot=structuredClone(next);
     }
-    try{
-      const baseKey='FR_REPLAY_BASE_V1:'+name+':canon',base=await dbGet(baseKey),memory=frTakeCanonMemory();
-      if(String(base?.logId)===logId){
-        const afterStamp=await frReplayStamp(saved,memory);
-        await dbSet(baseKey,{...base,afterArchive:saved,afterMemory:memory,afterStamp,ledgerReplayError:''});
-        const ceKey='FR_REPLAY_BASE_V1:'+name+':ce',ce=await dbGet(ceKey);
-        if(String(ce?.logId)===logId&&ce.afterStamp===base.afterStamp)await dbSet(ceKey,{...ce,afterStamp});
-      }
-      if(run){
-        for(const key of ['result','executionResult'])if(run[key])run[key]={...run[key],ledgerPlan:{...run[key].ledgerPlan,next},ledgerReplayError:''};
-        const display=frCanonCurrentDisplays.get(name);
-        if(run._currentDisplayRestored&&display?.runs?.[run.phase]?.id===run.id){
-          display.runs[run.phase].result=run.result;
-          await frCanonCurrentDisplayQueue(display,()=>dbSet(display.key,{logId,runs:display.runs}));
-        }else await frCanonCurrentDisplaySave(run,true);
-        frCanonTraceRenderSoon();
-      }
-    }catch(error){console.warn('[原著补演] 账本已保存，展示同步失败：',error);}
+    await syncSaved(saved,next,false);
     const message=review.status==='done'?'账本变异记录已更新并保存。':'本轮无新增变异，账本已在本地核对并保存。';
     if(typeof showDanmaku==='function')showDanmaku(message,'success');
     return {status:'ok',landed:true,message};
@@ -2930,13 +3189,16 @@ async function frCommitCanonProposal(input, proposal) {
       var archive = await db.archives.get(boundary.archiveName);
       if(typeof src.timelineSource==='string')await frTimelineAssertSource(src.timelineSource);
       frAssertCanonInput(src);
-      if (!frCanonSameArchive(archive, boundary.archive) || JSON.stringify(currentState) !== boundary.stateText) {
+      if ((!frCanonSameArchive(archive, boundary.archive) &&
+          !(proposal.prebuiltReadback&&frCanonSamePrebuiltArchive(archive,boundary.archive,boundary.logId))) ||
+          JSON.stringify(currentState) !== boundary.stateText) {
         throw new Error('补演期间存档或正文已变化，拒绝覆盖新状态');
       }
       var log = archive.data.logs.find(function(l) { return l.id === boundary.logId; });
       if (!log) throw new Error('补演正文楼层已被删除');
       if(actorOnly)for(var receipt of actorReceipts){if(log.canonActorCommits?.[receipt.actorId])throw new Error('该人物本轮已经保存，拒绝重复应用：'+receipt.name);}
       memory = frTakeCanonMemory();
+      if(typeof frReplayRecordCanonWriteBase==='function')frReplayRecordCanonWriteBase(boundary,boundary.archive,memory);
       frCanonCommitScope = src;
       currentState = structuredClone(currentState); WORLD_MAP_DATA = structuredClone(WORLD_MAP_DATA);
       var targets = proposal.targets || [];
@@ -2988,7 +3250,8 @@ async function frCommitCanonProposal(input, proposal) {
         appliedItems=eventResult.itemReceipts;
       }
       frAssertCanonCommit();
-      var characters = await ceApplyCharacterDeltaWithStateSync(proposal.characterDelta || [], {targetMap:targetMap,syncState:false,ensureArchiveEntries:true});
+      if (proposal.prebuiltReadback) frBindPrebuiltActorIdentities(currentState, targets);
+      var characters = await ceApplyCharacterDeltaWithStateSync(proposal.characterDelta || [], {targetMap:targetMap,syncState:false,ensureArchiveEntries:true,skipBreakthroughWhite:!!proposal.prebuiltReadback});
       if (!characters || characters.error) throw new Error('人物应用失败：' + String(characters && characters.error || '无结果'));
       // 预览通过不等于实际落档通过；从事务内权威世界档案回读后再确认。
       var profileArchive = await db.archives.get(boundary.archiveName);
@@ -3179,6 +3442,7 @@ async function frCommitCanonProposal(input, proposal) {
         frCanonRefreshPrebuiltActorDifferences(src.ledger,archive,boundary.logId,affectedIds);
         var updatedNames=Array.from(new Set([...targets.map(function(t){return t.name;}),...allSaved.map(function(r){return r.name;})].filter(Boolean)));
         src.ledger.lastTurn=Object.assign({},src.ledger.lastTurn || {},{...(proposal.prebuiltReadback?{actorCount:updatedNames.length}:{}),updatedNames:updatedNames,updatedIds:Array.from(new Set([...targets.map(function(t){return t.id;}),...allSaved.map(function(r){return r.actorId;})])),biographyNames:Object.keys(src.biography || {}),worldNoChanges:structuredClone(src.worldNoChanges || [])});
+        if (boundary.inferredClock) frCanonAlignInferredClock(currentState,boundary.inferredClock,src.ledger.worldTime);
         currentState.canonLedger = structuredClone(src.ledger);
         archive.data.state.canonLedger = structuredClone(src.ledger);
       }
@@ -3220,7 +3484,9 @@ async function frCommitCanonProposal(input, proposal) {
       if(!actorOnly){
         log.canonWorldNoChanges=structuredClone(src.worldNoChanges || []);
         log.canonTurnCommit = {id:receiptId,worldTime:src.ledger.worldTime,stateText:JSON.stringify(currentState),...(proposal.prebuiltReadback?{mode:'prebuilt'}:{})};
+        if (boundary.coveredClock) log.canonStoryTurn='no_progress';
         delete log.canonPending;
+        delete log.canonPrebuiltContent;
       }
       await db.archives.put(archive);
       frAssertCanonCommit();
@@ -3283,7 +3549,8 @@ async function frCommitCanonProposal(input, proposal) {
     if (typeof document !== 'undefined' && typeof createLogEntryElement === 'function') {
       var renderedLog = committed.data.logs.find(function(l) { return l.id === boundary.logId; });
       var logElement = document.querySelector('.log-entry[data-log-id="'+boundary.logId+'"]');
-      if (renderedLog && logElement) logElement.replaceWith(createLogEntryElement(renderedLog,'ai'));
+      if (renderedLog && logElement) logElement.replaceWith(createLogEntryElement(renderedLog,'ai',
+        {context:frCreateDialogueAvatarContext(committed,boundary.archiveName,boundary.logId)}));
     }
   } catch (uiError) { console.warn('[原著补演] 已保存，但界面刷新失败:', uiError); }
   if (typeof cloudStorageConfig !== 'undefined' && cloudStorageConfig.enabled && cloudStorageConfig.autoSync) {
