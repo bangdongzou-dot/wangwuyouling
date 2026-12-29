@@ -429,7 +429,8 @@ function frNativeEvolutionCommandContract(legacyClockContract = false) {
   var contract = [
     '# 当前前端原生命令（优先于其他规则中的路径/独立版示例）',
     'commands 数组的每项必须是原生函数调用字符串，每项一条完整调用，参数只写合法JSON。不得输出path line、短指令、op对象或state函数。实际回复信封由本阶段最终输出合同决定。',
-    '人物：add("C1", {"4":"现态","27":"当前动机"})；set({"0":"C3","1":"姓名|男","2":"炼气三层(20%)|身份"})仅用于entry新建；de("C1")仅用于临时离场；主角技能set({"0":"S_Example","1":"已学会技能","2":"一品","3":"木","4":"真实技能描述","5":"3","6":"当前已生效效果","7":"10/100","8":"5法力","9":"一层:当前效果;二层:后续效果"})/de("真实S技能ID")进入8表；NPC技能addSkill("C1",{"0":"S_Example","1":"木刺术","2":"一品","3":"木","4":"已学会木刺术","5":"3","6":"凝木成刺","7":"10/100","8":"5法力","9":"一层:凝木成刺;二层:连续发射"})/deSkill("C1", "真实技能ID")；addTrait("B1",{"name":"灵体","rarity":"稀有","bonus":{"法攻":25},"effects":"先天灵体"})；deTrait("B1", "词条名")。已有角色不整表覆盖。',
+    '人物：add("C1", {"4":"现态","27":"当前动机"})；set({"0":"C3","1":"姓名|男","2":"炼气三层(20%)|身份"})仅用于entry新建；de("C1")仅用于临时离场；主角技能set({"0":"S_Example","1":"已学会技能","2":"一品","3":"木","4":"真实技能描述","5":"3","6":"当前已生效效果","7":"10/100","8":"5法力","9":"一层:当前效果;二层:后续效果"})/de("真实S技能ID")进入8表（对B1使用addSkill("B1",{...})/deSkill("B1","真实S技能ID")也会写入8表）；NPC技能addSkill("C1",{"0":"S_Example","1":"木刺术","2":"一品","3":"木","4":"已学会木刺术","5":"3","6":"凝木成刺","7":"10/100","8":"5法力","9":"一层:凝木成刺;二层:连续发射"})/deSkill("C1", "真实技能ID")；addTrait("B1",{"name":"灵体","rarity":"稀有","bonus":{"法攻":25},"effects":"先天灵体"})；deTrait("B1", "词条名")。已有角色不整表覆盖。',
+    '【技能与词条严格分流（铁律）】①凡正文明确已学会、初成、入门、初步掌握、推演成型并可施展的每一门具名武技/术法/神通/遁术/秘术，必须逐门写入技能表（主角用 set({"0":"S_B1_01",...}) 进入8表，NPC用 addSkill("C1",...) 进入本人skills），严禁合并打包、漏写或仅塞进总结/词条跳过技能表；仅纸上构想尚无灵力施展的不入技能表。②词条（addTrait）只记录先天体质、血脉、天赋、命格、境界道韵特质或标志性称谓等常驻自身特性，绝不记录、罗列或替代具名技能/招式清单（例如参悟法则领悟多门神通时，法则感悟可记为纯道韵特质，但每一门具名神通必须独立逐条写入技能表，词条 desc/effects 中不得附带或复述招式清单）。',
     /* ★★ 2026-11-06 修正：原来这句写「只写 current，不写 max」，
      * 与①原卡世界书 main.js:948「{"current":<当前值>,"max":<上限值>}」
      *   ②执行器 canon-runtime.js:644「current 与 max 都必须是有限数字」
@@ -447,7 +448,7 @@ function frNativeEvolutionCommandContract(legacyClockContract = false) {
       '物品交付核对双方和实际数量，已有物品只用 transferItem 一次。归包内按原物品结算。可确认交付批次但没有精确数量时，以一批及原文数量注明，禁止虚构粒数。',
     (typeof CE_CORE!=='undefined'&&CE_CORE['inventory-stock']?.INVENTORY_COMPRESSION_RULE) ||
       '储物袋达到 18 条实际库存记录时，程序在本轮结算后检查一次。已有套装按一条计，保留包内每件的原始结算数据。消耗或转移使用库存快照中对应子物品的编号，禁止用套装编号替代。整理库存不生成增减命令。',
-    'equipItem({"owner":"B1","slot":"weapon","itemId":"I_Example","data":{"0":"I_Example","1":"铁剑","2":"武器","3":"已持有的铁剑","4":"容器: 法器·下品 | 加成: 物攻 | 传导率: 0.06 | 门槛: 2/8","5":"1"}})；unequipItem({"owner":"B1","slot":"weapon"})；refreshItemData({"owner":"B1","itemId":"I_Example","data":{"3":"已确认的新描述"}})；updateItemQuantity({"owner":"B1","itemId":"真实ID","newQuantity":2})。slot仅weapon/armor/technique/treasure。装备归物品阶段，不能在人物阶段再写一遍。',
+    'equipItem({"owner":"B1","slot":"weapon","index":1,"itemId":"I_Example","data":{"0":"I_Example","1":"铁剑","2":"武器","3":"已持有的铁剑","4":"容器: 法器·下品 | 加成: 物攻 | 传导率: 0.06 | 门槛: 2/8","5":"1","equipmentRole":"weapon","artifactTier":"法器"}})；unequipItem({"owner":"B1","slot":"weapon","index":1,"itemId":"I_Example"})；refreshItemData({"owner":"B1","itemId":"I_Example","data":{"3":"已确认的新描述"}})；updateItemQuantity({"owner":"B1","itemId":"真实ID","newQuantity":2})。slot仅weapon/armor/technique/treasure。武器和持用盾牌共用 weapon 两格，按实际位置填 index 0 或 1。装备归物品阶段，不能在人物阶段再写一遍。',
     'transferSpiritStones({"from":"B1","to":"C1","amount":10,"reason":"正文已成立的交付"})使用本地已有语义；不要写中文灵石变动或再写26列重复结算。',
     '杂项：addSmallSummary("小结正文")；addLargeSummary("长期总结")；addWorldEvent("时间","地点","世界事件")；updateWorldEvent("现有事件ID","时间","地点","内容")；deleteWorldEvent("现有事件ID")；createLocation({"type":"poi","data":{真实地点数据}})；updateRegion({"name":"已有区域","points":[[0,0],[1,1]]})；deleteLocation("已有POI名")；场景地图使用本轮注入的原生v3增量合同。任务、地图、世界事件各自核对已发生的变化，大小总结不能替代这些指令。',
     '当前时间地点只使用 add("TIME_LOCATION_ROW", {"0":"时间/地点 坐标"})。以本轮正文结束处的明确时间地点为准，登场阶段写 entry.globalCommands；仅当前端指定杂项接管时改由杂项写入。无实际变化不写，不能两边重复写入。天气没有本地独立写入字段。',
@@ -570,7 +571,8 @@ function frNativeEvolutionStageContract(type, targetId, legacyClockContract = fa
     'commands 数组的每项必须是原生函数调用字符串，每项一条完整调用，参数只写合法JSON。不得输出path line、短指令、op对象或state函数。实际回复信封由本阶段最终输出合同决定。',
     '每条原生命令使用完整函数调用，参数是合法 JSON。回复结构服从本阶段的最终输出合同。不得输出路径短指令、op 对象或 state 函数。');
   var final = '# 本阶段最终原生输出合同（最高优先级）\n只输出一组<upstore>原生函数调用</upstore>，可在它前面放一组<thinking>简短审计</thinking>。没有变化输出<upstore></upstore>。禁止JSON信封、Markdown围栏、state标签、路径短指令和op对象。';
-  if (['player','npc','beast'].includes(type)) final += '\n只允许本角色ID『' + (targetId || '${character_id}') + '』的个人变量，严禁输出其他人物、地图、总结、物品、装备或灵石事务；已有inventory/equipment保持不变，由物品阶段统一处理。B1禁止12/35、内心和代决计划。人物第11列只存无加成白值；新建或待补档案必须按本预设补齐13项属性、年龄、寿元和isBonded，禁止将装备、功法、词条或临时效果的加成写回白值。已有白值仅在已成立的永久变化时更新，临时资源消耗只改current并携带原max；updateAttribute的current与max必须同时提供且为有限数字。灵兽沿原7表8/9列当前/最大资源格式，不能强套人物第11列。最终加成及容器结算交本地计算，不得把最终属性再次填入容器公式。NPC列35仅entry.deedsUpdates负责。技能/词条保留原生增量helper，不整表覆盖。';
+  if (type === 'beast') return final + '\n只用 add 更新本灵兽 ID『' + (targetId || '${character_id}') + '』实际变化的第 7 表列。8、9 列分别写血量、法力的“当前值/最大值”。灵兽使用第 5 列神通，第 3、4 列保持当前外貌及状态。已明确化形可保存 hasHumanForm:true，本轮切换时同时写 form（兽形或人形）。物品扣减交物品阶段。';
+  if (['player','npc'].includes(type)) final += '\n只允许本角色ID『' + (targetId || '${character_id}') + '』的个人变量，严禁输出其他人物、地图、总结、物品、装备或灵石事务；已有inventory/equipment保持不变，由物品阶段统一处理。B1禁止12/35、内心和代决计划。人物第11列只存无加成白值；新建或待补档案必须按本预设补齐13项属性、年龄、寿元和isBonded，禁止将装备、功法、词条或临时效果的加成写回白值。已有白值仅在已成立的永久变化时更新，临时资源消耗只改current并携带原max；updateAttribute的current与max必须同时提供且为有限数字。灵兽沿原7表8/9列当前/最大资源格式，不能强套人物第11列。最终加成及容器结算交本地计算，不得把最终属性再次填入容器公式。NPC列35仅entry.deedsUpdates负责。技能/词条保留原生增量helper，不整表覆盖。';
   if (type === 'item_management') final += '\n本阶段只允许createItem/transferItem/transferSpiritStones/consumeItem/destroyItem/equipItem/unequipItem/refreshItemData/updateItemQuantity。所有非转移命令必须带真实owner，updateItemQuantity也必须带owner。createItem使用item六列对象，不用共享定义/别名。逐笔核对实际取得、交付、消耗、装备与数量变化；正文已完成的交换双方均要核对，未成交、未来计划或无可靠归属的物品不落地。禁止人物、技能、词条、总结和地图命令。';
   if (type === 'misc_management') final += '\n本阶段只允许原生世界事件、大小总结、地图与既有任务通道；SCENE_MAP沿用add("SCENE_MAP",{"1":v3对象})。时间地点仅按本轮明确归属接管，禁止B1/C/G/P、物品、技能、词条、reviewPlayerGoal、天气路径和任何没有本地消费者的helper。';
   if (legacyClockContract) final = final.replace('逐笔核对实际取得、交付、消耗、装备与数量变化；正文已完成的交换双方均要核对，未成交、未来计划或无可靠归属的物品不落地。', '');
@@ -2533,6 +2535,13 @@ function frAdaptCurrentStageContracts(preset) {
       if(typeof rule.content!=='string')return;
       var id=rule.id;
       var before=rule.content;
+      if (scope==='beast') {
+        rule.content=rule.content
+          .replace('不输出现代beasts对象、speciesRole、group、form、activeSkills或自动化形人物映射。群体数量、化形外观及已成立经历仅在已有外貌/状态文字中按事实描述，不虚造本地字段或自动机制；资源变化保留真实max。',
+            '群体数量和已成立经历写外貌或状态。形态按本地 form、hasHumanForm、beastAppearance、humanAppearance 写入同一 P_ ID。资源变化保留真实max。')
+          .replace('化形只在实际外貌/状态事实描述，不生成第二人物壳或未实现人物态字段。',
+            '化形依事实写当前 form 和外貌，复用原有 P_ ID。');
+      }
       if(id==='player-items')rule.content=rule.content.replace(
         '但若当前提示已明确给出真实持有物，可以据此对既有物品输出 equipItem/unequipItem，并按当前场景自主判断是否需要切换到更合适的配置。',
         '本阶段仅据此核对人物状态，穿戴变化交物品阶段。');
@@ -2679,16 +2688,28 @@ function frRetireBuiltinLegacyEquipmentSections(preset) {
   });
 }
 
+var FR_WEAPON_ITEM_EXAMPLE = '【武器】{"1":"青钢剑","2":"武器","3":"青钢锻成的单手剑","4":"可斩击与格挡","5":"1","equipmentRole":"weapon"}';
+var FR_HELD_SHIELD_ITEM_EXAMPLE = '【持用盾牌】{"1":"玄铁小盾","2":"武器","3":"可持握也可御使的实体盾牌","4":"用于抵挡正面攻击","5":"1","equipmentRole":"shield","artifactTier":"法器"}。可装备在 weapon 的 0 或 1 号位，器阶按项核实。';
+
+function frInstallCurrentItemExamples(rules) {
+  var sample = frCurrentItemExamplesRule();
+  var existing = rules.find(function(rule) { return rule.id === sample.id; });
+  if (!existing) rules.push(sample);
+  else if (typeof existing.content === 'string' && !existing.content.includes(FR_HELD_SHIELD_ITEM_EXAMPLE))
+    existing.content = existing.content.replace(FR_WEAPON_ITEM_EXAMPLE + '\n', FR_WEAPON_ITEM_EXAMPLE + '\n' + FR_HELD_SHIELD_ITEM_EXAMPLE + '\n');
+}
+
 function frCurrentItemExamplesRule() {
   return {
     id:'standalone-current-item-examples', name:'按类写完整物品与实际装备', enabled:true,
     content:[
       '先按物品实际功能分类，再填写对应原生列。下列示例是落地后的字段形状，仅供参考，数量、材料、品阶和功法效果均须据本轮资料填写，不照抄样品或用样品作得物证据。第0列由当前阶段按自身 ID 契约处理；不输出物品第9至11列。',
       '第2列分类使用：武器、护甲（头部／身体／腿部／饰品由 equipmentRole 区分）、法宝（含本命、飞行等用途）、功法（主修／炼体／神识／百艺由 equipmentRole 区分）、丹药、符箓、食物、油料、消耗品、材料、药材、阵盘、重要物品、杂物或其他物品。器类与品阶用第4列容器描述，不与物品分类混写。',
-      '分类顺序：可持续修习的成体系法门或百艺教材→功法；手持用于攻防→武器，穿戴防护→对应护甲位，独立御使→法宝；用掉或耗尽→消耗品；用于配制或炼制的原料→材料；仅在有持有依据且用途为纪念、凭证或任务时才归重要物品；普通工具或杂物按自身用途。书、玉简、卷轴只是载体，不决定分类。此处按用途的具体判例优先于旧通用物品示例。',
-      '【武器】{"1":"青钢剑","2":"武器","3":"青钢锻成的单手剑","4":"可斩击与格挡","5":"1","equipmentRole":"weapon"}',
+      '分类顺序：可持续修习的成体系法门或百艺教材→功法；凡器、法器作为兵器或明确持用、御使的实体盾牌→武器，穿戴防护→对应护甲位，其余法宝等阶及以上的御使器物→法宝；用掉或耗尽→消耗品；用于配制或炼制的原料→材料；仅在有持有依据且用途为纪念、凭证或任务时才归重要物品；普通工具或杂物按自身用途。书、玉简、卷轴只是载体，不决定分类。此处按用途的具体判例优先于旧通用物品示例。',
+      FR_WEAPON_ITEM_EXAMPLE,
+      FR_HELD_SHIELD_ITEM_EXAMPLE,
       '【护甲】{"1":"护身皮甲","2":"护甲","3":"加厚熟革缝制的上身护甲","4":"抵御轻微划伤","5":"1","equipmentRole":"body"}。头部、腿部、饰品用相同列，分别标明 head、legs、accessory；不把普通衣着直接当护甲。',
-      '【法器／法宝】{"1":"青光飞梭","2":"法宝","3":"御空赶路的梭形法宝","4":"容器: 法宝·上品 | 加成: 脚力 | 传导率: 0.30 | 门槛: 400/900","5":"1"}。武器法器写 weapon，防护法器写对应护甲位，普通法宝及其他可用宝物进普通法宝位。本命法宝用 natal，需有本命事实且本人已到结丹期。',
+      '【法器／法宝】{"1":"青光飞梭","2":"法宝","3":"御空赶路的梭形法宝","4":"容器: 法宝·上品 | 加成: 脚力 | 传导率: 0.30 | 门槛: 400/900","5":"1"}。普通兵器写 weapon，持用盾牌写 shield，穿戴护甲写对应部位，其他实际达到法宝等阶的普通器物进普通法宝位。本命法宝用 natal，需有本命事实且本人已到结丹期。',
       '【主修功法】{"1":"引气口诀","2":"功法","3":"墨居仁所授长春功入门经卷","5":"1","6":"入门口诀","7":"只载入门","8":"入门：调息并感应气息","equipmentRole":"main"}。第6、7、8列须给实际品阶、可修上限和各境界修习效果；无依据不要把入门经卷当完整长春功，也不要编造额外境界或加成。主修、炼体、神识、百艺分别用 main/0、body/1、spirit/2、craft/3。单次施展的法术或学会的技艺是技能，并非持续修习的功法；若另有实体教程，按实体用途另行归类。',
       '【百艺功法】{"1":"辨药基础","2":"功法","3":"墨居仁所授的辨药入门经卷","5":"1","6":"基础教材","7":"辨药入门","8":"入门：识别常见药草，学习按药性和用途归类","equipmentRole":"craft"}。用这本经卷持续学习辨药时装备到百艺；已习得的采药等技能可同时记录，不替代经卷。',
       '【丹药／消耗品】{"1":"止血散","2":"丹药","3":"研细并用纸包封存的药散","4":"外敷止血，一包一次","5":"2"}。符箓、食物、油料等分别写实际用法和计量单位。',
@@ -3223,6 +3244,14 @@ function frAdaptNpcManualLearningRules(preset) {
   });
   meta.npcManualLearningVersion=2;
 }
+
+var FR_SKILL_TRAIT_SEPARATION_RULE = {
+  id:'fr-skill-trait-separation-v1',
+  name:'技能必入技能表且词条不记技能',
+  enabled:true,
+  role:'system',
+  content:'【技能必入技能表，词条绝不记技能】本规则优先于旧版词条汇总示例，同时适用于主角 B1 与所有 NPC。\n一、具名技能逐门落技能表：凡正文明确已经学会、初成、入门、初步掌握、推演成型并可施展的每一门具名武技、术法、神通、遁术、阵术或秘术，必须逐门写入技能变量（主角 B1 用 set({"0":"S_B1_01",...}) 写入 8 表，NPC 用 addSkill("C1",...) 写入本人第 9 列 skills）。无论本轮一次掌握一门还是多门招式，都必须逐一登记，严禁合并成一条、严禁只写进摘要或词条而跳过技能表。\n二、词条严禁记录技能：addTrait 只记录先天体质、血脉、天赋、命格、境界道韵特质、特殊抗性或标志性称谓等常驻自身特性，禁止用词条替代技能表，也禁止在词条的 desc 或 effects 中罗列、概括收纳具名技能或招式清单。例如参悟某法则并据此修成多门具名神通时，法则感悟本身可记为纯道韵特质（只写感悟来源与常驻特性），而每一门具名神通必须独立逐条写入技能表，词条内不再复述招式名称清单。\n三、尚未掌握的区分：仅停留在纸上构想、推演总纲或因境界/灵力不足完全无法施展的招式，暂不写入技能表，待正文确认已具备条件并初步掌握或能够施展时，再逐门写入技能表。'
+};
 
 var FR_SKILL_DESCRIPTION_RULE = {
   id:'fr-skill-description-boundary',
@@ -3948,10 +3977,22 @@ var FR_VARIABLE_INFERENCE_ANCHORS = [
     "hash": "67861e19db61ed610577722f75e83a00d5906559d6f74d5b45a25da1e636ab70"
   },
   {
+    "scope": "sharedRules",
+    "id": "c-rule-shared",
+    "length": 9103,
+    "hash": "6aab97a6360d48bf412f18c6349c83705a3ab806c07dadab41df3544b8bcd483"
+  },
+  {
     "scope": "itemSharedRules",
     "id": "c-rule-item",
     "length": 9094,
     "hash": "67861e19db61ed610577722f75e83a00d5906559d6f74d5b45a25da1e636ab70"
+  },
+  {
+    "scope": "itemSharedRules",
+    "id": "c-rule-item",
+    "length": 9103,
+    "hash": "6aab97a6360d48bf412f18c6349c83705a3ab806c07dadab41df3544b8bcd483"
   },
   {
     "scope": "entrySharedRules",
@@ -4086,7 +4127,6 @@ function frAdaptEvolutionPreset(preset, referencePreset) {
     Object.values(copy.prompts||{}).forEach(function(group){if(!group)return;group.systemPrompt=currentItemSchema(group.systemPrompt);(group.rules||[]).forEach(function(rule){rule.content=currentItemSchema(rule.content);});});
     ['sharedRules','itemSharedRules','entrySharedRules'].forEach(function(key){(copy[key]||[]).forEach(function(rule){rule.content=currentItemSchema(rule.content);});});
     Object.keys(copy.contentTemplates||{}).forEach(function(key){copy.contentTemplates[key]=currentItemSchema(copy.contentTemplates[key]);});
-    var itemExamples = frCurrentItemExamplesRule();
     // Replace the obsolete classification sections themselves so DS and ordinary models see only one authority.
     [copy.itemSharedRules,copy.sharedRules,copy.prompts?.merged_variables?.rules].forEach(function(rules){
       (rules||[]).forEach(function(rule){
@@ -4106,12 +4146,12 @@ function frAdaptEvolutionPreset(preset, referencePreset) {
         '## 五、按类构造物品\n\n按「按类写完整物品与实际装备」填写原生物品数据，再按本节指令格式及当前证据契约封装。\n\n');
     });
     var itemRules = copy.itemSharedRules || (copy.itemSharedRules = []);
-    if (!itemRules.some(function(rule){return rule.id===itemExamples.id;})) itemRules.push(itemExamples);
+    frInstallCurrentItemExamples(itemRules);
     var mergedRules = copy.prompts?.merged_variables?.rules;
     (mergedRules||[]).filter(rule=>rule.id==='mv-7').forEach(function(rule){
       rule.content=rule.content.replace('Beast 本体等级只写 beasts.<id>.realm / realmProgress，禁止把 Beast 本体修为另写进 beast.第4列品质。','灵兽本体等级只写本地第7表第2列；第4列是当前状态，不存等级。');
     });
-    if (Array.isArray(mergedRules) && !mergedRules.some(function(rule){return rule.id===itemExamples.id;})) mergedRules.push(frPresetCompatCopy(itemExamples));
+    if (Array.isArray(mergedRules)) frInstallCurrentItemExamples(mergedRules);
     var cultivation = {
       id:'fr-npc-cultivation-outcome',name:'NPC 修为与功法进展判定',enabled:true,
       content:[
@@ -4133,6 +4173,8 @@ function frAdaptEvolutionPreset(preset, referencePreset) {
   if (/^(?:ds-)?(?:full|light)$/.test(copy.frBuiltinCatalogId || '') &&
       Array.isArray(copy.sharedRules) && !copy.sharedRules.some(rule=>rule.id===FR_SKILL_DESCRIPTION_RULE.id))
     copy.sharedRules.push(frPresetCompatCopy(FR_SKILL_DESCRIPTION_RULE));
+  if (Array.isArray(copy.sharedRules) && !copy.sharedRules.some(rule=>rule.id===FR_SKILL_TRAIT_SEPARATION_RULE.id))
+    copy.sharedRules.push(frPresetCompatCopy(FR_SKILL_TRAIT_SEPARATION_RULE));
   frAdaptFortuneTraitRules(copy);
   frAdaptBasicProfileRules(copy);
   // 原生协议投影可能带回旧装备句，最终以同一精确迁移表收口，不覆盖自定义规则。

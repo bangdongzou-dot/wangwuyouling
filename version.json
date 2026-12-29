@@ -6,12 +6,20 @@
     "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
     "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
   },
-  "version": "1.4.2",
+  "version": "1.4.3",
   "url": "https://raw.githubusercontent.com/bangdongzou-dot/wangwuyouling/main/index.html",
-  "sha256": "a7b752415432a366b4a306de12be5bd60d9b8afada5b8f7d167dc531543f7d88",
-  "size": 52303482,
+  "sha256": "0a212dbfc18c6c9f00be37091b564dc773f8e02372680539ea10a305c92569ca",
+  "size": 52311007,
   "notes": "",
   "changelog": [
+    {
+      "version": "1.4.3",
+      "date": "2026-12-30",
+      "items": [
+        "【修复】从根本强化变量演化「技能与词条分流」规则：正文明确已学会或初步掌握的具名武技、术法、神通与遁术现强制逐门写入技能表，严禁漏写或合并打包；词条仅记录体质、血脉、天赋、道韵特质等常驻自身特性，不再收纳或罗列技能清单。",
+        "【修复】修复并发演化单条回退路径中主角 `B1` 的 `addSkill`、`deSkill` 与 `useSkill` 未正确路由至主角技能表（8 表）的问题，确保无论哪种原生指令均能稳稳显示在「我的技能」面板中。"
+      ]
+    },
     {
       "version": "1.4.2",
       "date": "2026-12-30",
@@ -713,5 +721,5 @@
       ]
     }
   ],
-  "releasedAt": "2026-12-29T17:48:35.798Z"
+  "releasedAt": "2026-12-29T18:11:46.081Z"
 }

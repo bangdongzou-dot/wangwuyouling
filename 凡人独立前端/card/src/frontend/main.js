@@ -51593,10 +51593,16 @@ function applyConcurrentEvolutionBioChanges(characterData, operation, options) {
       modified = true;
     }
   } else if (command === 'addSkill' && skillData && typeof skillData === 'object') {
-    const remarks = parseRemarksString(characterData['9'] || '');
-    remarks['skills'] = JSON.stringify(frMergeNpcSkills(remarks,[skillData],targetId));
-    characterData['9'] = serializeRemarksObject(remarks);
-    modified = true;
+    if (targetId === 'B1') {
+      if (typeof frWritePlayerSkill === 'function' && frWritePlayerSkill(currentState, skillData)) {
+        modified = true;
+      }
+    } else {
+      const remarks = parseRemarksString(characterData['9'] || '');
+      remarks['skills'] = JSON.stringify(frMergeNpcSkills(remarks,[skillData],targetId));
+      characterData['9'] = serializeRemarksObject(remarks);
+      modified = true;
+    }
   } else if (command === 'addTrait' && traitData && typeof traitData === 'object') {
     const remarks = parseRemarksString(characterData['9'] || '');
     let currentTraits = parseNestedJsonString(remarks['traits'], []);
@@ -51646,29 +51652,44 @@ function applyConcurrentEvolutionBioChanges(characterData, operation, options) {
     characterData['9'] = serializeRemarksObject(remarks);
     modified = true;
   } else if ((command === 'deItem' || command === 'deSkill' || command === 'deTrait' || command === 'deGongfa') && subId) {
-    const remarks = parseRemarksString(characterData['9'] || '');
-    const listKey =
-      command === 'deItem' ? 'inventory' : command === 'deSkill' ? 'skills' : command === 'deTrait' ? 'traits' : 'gongfa';
-    let currentList = parseNestedJsonString(remarks[listKey], []);
-    if (!Array.isArray(currentList)) currentList = [];
-    const filtered = currentList.filter(item => {
-      if (!item || typeof item !== 'object') return true;
-      if (command === 'deTrait') {
-        const name = item.name || item['name'];
-        return name !== subId;
+    if (command === 'deSkill' && targetId === 'B1') {
+      const skillTable = currentState && currentState['8'] && typeof currentState['8'] === 'object' ? currentState['8'] : null;
+      if (skillTable) {
+        for (const key of Object.keys(skillTable)) {
+          const item = skillTable[key];
+          const itemId = item && (item['0'] || item.id || key);
+          const itemName = item && (item['1'] || item.name);
+          if (key === subId || itemId === subId || itemName === subId) {
+            delete skillTable[key];
+            modified = true;
+          }
+        }
       }
-      if (command === 'deGongfa') {
-        const name = item.name || item['name'] || item['1'];
+    } else {
+      const remarks = parseRemarksString(characterData['9'] || '');
+      const listKey =
+        command === 'deItem' ? 'inventory' : command === 'deSkill' ? 'skills' : command === 'deTrait' ? 'traits' : 'gongfa';
+      let currentList = parseNestedJsonString(remarks[listKey], []);
+      if (!Array.isArray(currentList)) currentList = [];
+      const filtered = currentList.filter(item => {
+        if (!item || typeof item !== 'object') return true;
+        if (command === 'deTrait') {
+          const name = item.name || item['name'];
+          return name !== subId;
+        }
+        if (command === 'deGongfa') {
+          const name = item.name || item['name'] || item['1'];
+          const itemId = item['0'] || item.id;
+          return name !== subId && itemId !== subId;
+        }
         const itemId = item['0'] || item.id;
-        return name !== subId && itemId !== subId;
+        return itemId !== subId;
+      });
+      if (filtered.length !== currentList.length) {
+        remarks[listKey] = JSON.stringify(filtered);
+        characterData['9'] = serializeRemarksObject(remarks);
+        modified = true;
       }
-      const itemId = item['0'] || item.id;
-      return itemId !== subId;
-    });
-    if (filtered.length !== currentList.length) {
-      remarks[listKey] = JSON.stringify(filtered);
-      characterData['9'] = serializeRemarksObject(remarks);
-      modified = true;
     }
   } else if (command === 'appendBiography' && typeof biography === 'string' && biography.trim()) {
     const appendOp = {
@@ -51682,7 +51703,9 @@ function applyConcurrentEvolutionBioChanges(characterData, operation, options) {
       modified = true;
     }
   } else if (command === 'useSkill') {
-    const skills = parseNestedJsonString(parseRemarksString(characterData['9'] || '').skills, []);
+    const skills = targetId === 'B1'
+      ? Object.values((currentState && currentState['8'] && typeof currentState['8'] === 'object') ? currentState['8'] : {})
+      : parseNestedJsonString(parseRemarksString(characterData['9'] || '').skills, []);
     frSpendSkillMana(characterData, skills, operation, frStatusWorldTime());
     modified = true;
   } else if (command === 'updateAttribute' && attribute && value) {
