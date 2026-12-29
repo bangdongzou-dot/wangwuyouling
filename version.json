@@ -6,12 +6,20 @@
     "htmlSha256": "cb0ca8b31f7eeb21290138f8b93d863d2ad337a437e8aa80e7f779bd92bf88bd",
     "signature": "CwnNLoLAB00a6TUEeLg2mWrmf8juv2OiY+8MPOwBghITVPFNNHtIrMUZdQ9KZYJfSlnNcQXUzxrzgzBWcvbhAg=="
   },
-  "version": "1.3.10",
+  "version": "1.4.0",
   "url": "https://raw.githubusercontent.com/bangdongzou-dot/wangwuyouling/main/index.html",
-  "sha256": "1b2b5252ed868cfb6692e821a09e3c44fa434ac24742510f055fab6ba3cfe43b",
-  "size": 52262810,
+  "sha256": "2a986041b305f2d5bfd273bdfff9934be9b40fe2cd1fb7017af075237aed5632",
+  "size": 52270560,
   "notes": "",
   "changelog": [
+    {
+      "version": "1.4.0",
+      "date": "2026-12-30",
+      "items": [
+        "【新增】知识检索向量库「恢复库」与直链加载原生支持 .json.gz 压缩包及 vectorF32 格式，并支持一次多选多个文件批量恢复。",
+        "【优化】恢复向量库时自动保留条目的「全局共享」属性（全存档立即可见，无需手动切换文件夹归属），并按 UUID 自动去重原地更新，重复恢复不产生冗余条目。"
+      ]
+    },
     {
       "version": "1.3.10",
       "date": "2026-12-29",
@@ -689,5 +697,5 @@
       ]
     }
   ],
-  "releasedAt": "2026-12-29T15:17:37.380Z"
+  "releasedAt": "2026-12-29T16:12:36.498Z"
 }
